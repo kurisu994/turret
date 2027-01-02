@@ -117,6 +117,9 @@ export function createBranchDeleteOperations(deps: BranchOperationDeps) {
         invalidateHistory: true,
         initiatedLockSeq,
       });
+      if (!applied.snapshotApplied) {
+        deps.refreshUndoStateForSession?.(targetRepoId, capturedGen);
+      }
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
         repoStore.clearErrorForSource(targetRepoId, 'branch_delete');
         if (

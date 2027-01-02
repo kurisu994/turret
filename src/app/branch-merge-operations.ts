@@ -144,6 +144,9 @@ export function createBranchMergeOperations(deps: BranchOperationDeps) {
         invalidateHistory: true,
         initiatedLockSeq,
       });
+      if (!applied.snapshotApplied) {
+        deps.refreshUndoStateForSession?.(targetRepoId, capturedGen);
+      }
       const sameSessionAfterApply =
         applied.snapshotApplied &&
         !isStaleResponseSnapshot &&

@@ -1,6 +1,6 @@
 import type { Snippet } from 'svelte';
 import type { FocusScope } from '$lib/actions';
-import type { RepoSnapshot, WindowFocusResponse } from '$lib/ipc';
+import type { CommandError, RepoSnapshot, WindowFocusResponse } from '$lib/ipc';
 import type {
   BranchOperationResponse,
   PullStrategy,
@@ -9,6 +9,7 @@ import type {
 } from '$lib/ipc_m11';
 import type { ActionsStore } from '$stores/actions.svelte';
 import type { DeliveredWavesOption, KeyboardPlatform } from '$stores/focus.svelte';
+import type { UndoStateLoadStatus } from '$stores/undo.svelte';
 import type { NonFastForwardRefreshStatus } from '../../app/repo-operation-state.svelte';
 import type {
   BranchCheckoutTriggerPayload,
@@ -113,6 +114,16 @@ export interface ToolbarProps {
   canPush?: boolean;
   canNewBranch?: boolean;
   canCheckoutBranch?: boolean;
+  /** 20C.3 仓库级撤销能力与按钮展示信息（由主壳按当前活跃仓库派生传入） */
+  canUndo?: boolean;
+  undoDepth?: number;
+  undoSummary?: string | null;
+  undoStateLoading?: boolean;
+  undoStateError?: CommandError | null;
+  undoStateStatus?: UndoStateLoadStatus;
+  undoTooltip?: string | null;
+  /** 撤销预览对话框是否正处于打开态（打开期间禁止 file.open_repo 等切换上下文动作，W1B-R1-P0-01） */
+  isUndoPreviewOpen?: boolean;
   /** 外部模态对话框是否处于打开态（打开期间通过宿主能力守卫拒绝背景写操作，R2-P1-07） */
   isModalOpen?: boolean;
   /** 当前活跃仓库是否处于前端或后端恢复锁（恢复期间阻断写动作并保留 Refresh 可用，R2-P1-07） */
@@ -153,6 +164,10 @@ export interface ToolbarProps {
   onCheckoutBranchAction?: () => void | Promise<void>;
   /** 工具栏/原生菜单/快捷键触发 repo.stash_save 打开 Save Stash 对话框处理器（12B.4） */
   onStashSaveAction?: () => void | Promise<void>;
+  /** 工具栏/原生菜单/快捷键触发 edit.undo 打开仓库撤销预览处理器（20C.3） */
+  onUndoAction?: () => void | Promise<void>;
+  /** 撤销摘要查询失败态下重新查询撤销栈状态的回调（W1B-R1-P2-06） */
+  onRetryUndoState?: () => void | Promise<void>;
   /** 12C.3 工具栏 Push 下拉「安全强制推送（Force-Push with Lease）」打开对话框回调 */
   onOpenForcePushDialog?: () => void;
   /** 12C.3 外层能力覆盖：是否允许打开安全强制推送对话框 */

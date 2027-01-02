@@ -24,6 +24,8 @@ export interface CommitAiControllerDeps {
     expectedGen: number,
     options?: { invalidateHistoryOnRefChange?: boolean },
   ) => Promise<unknown>;
+  /** 写操作完成后按原仓库与会话代次补发撤销摘要查询（防止先广播快照后入栈竞态，W1B-R1-P1-02） */
+  refreshUndoStateForSession?: (repoId: string, capturedGen: number) => void;
   bumpHistoryRefreshSeq: () => void;
 }
 
@@ -60,16 +62,27 @@ export function createCommitAiController(deps: CommitAiControllerDeps) {
     handleComposerAmendChange(result);
   }
 
-  /** 提交成功后统一刷新仓库快照、Amend 勾选态、引用树与历史列表（保留仍有效的历史选择并同步远端风险） */
-  function handleCommitSuccess(committedSnap: RepoSnapshot): void {
+  /** 提交成功后统一刷新仓库快照、Amend 勾选态、引用树、历史列表与撤销栈摘要（保留仍有效的历史选择并同步远端风险） */
+  function handleCommitSuccess(
+    committedSnap: RepoSnapshot,
+    expectedSelectionGeneration?: number,
+  ): void {
+    const capturedGen =
+      expectedSelectionGeneration ?? repoStore.selectionGeneration;
+    const prevAcceptedSeq = repoStore.acceptedSnapshotSeq;
     deps.handleIncomingSnapshot(committedSnap, { verifiedCurrentWindowOwner: true });
     actionsStore.setChecked('repo.amend_toggle', draftStore.amend);
     deps.bumpHistoryRefreshSeq();
     void deps.loadRefsForActiveRepo(
       committedSnap.repoId,
-      repoStore.selectionGeneration,
+      capturedGen,
       { invalidateHistoryOnRefChange: false },
     );
+    // W1B-R1-P1-02：若后端先广播同版本快照、提交后才完成撤销记录入栈，handleIncomingSnapshot 会被单调性检查跳过；
+    // 无论快照是否被重新接纳，写完成后均确保按仓库与会话代次补发一次撤销摘要查询。
+    if (repoStore.acceptedSnapshotSeq === prevAcceptedSeq) {
+      deps.refreshUndoStateForSession?.(committedSnap.repoId, capturedGen);
+    }
   }
 
   /** 统一执行主壳提交动作（R1-P1-01：严格拒绝空基准或与当前 repo/HEAD 不匹配或未确认漂移目标的 Amend 提交） */
@@ -95,6 +108,7 @@ export function createCommitAiController(deps: CommitAiControllerDeps) {
     if (!isRepoCommitReady(draftStore, snap)) {
       return;
     }
+    const capturedGen = repoStore.selectionGeneration;
     const rescanWithStatus = resolveRescanRepoSnapshotWithStatus(
       deps.rescanRepoSnapshot,
     );
@@ -124,7 +138,7 @@ export function createCommitAiController(deps: CommitAiControllerDeps) {
       },
     );
     if (res.ok && res.snapshot !== null) {
-      handleCommitSuccess(res.snapshot);
+      handleCommitSuccess(res.snapshot, capturedGen);
     }
   }
 

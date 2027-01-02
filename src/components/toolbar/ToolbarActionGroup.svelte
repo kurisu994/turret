@@ -39,6 +39,17 @@
     buttonDescriptors: readonly ToolbarButtonDescriptor[];
     leadingButtonDescriptors: readonly ToolbarButtonDescriptor[];
     trailingButtonDescriptors: readonly ToolbarButtonDescriptor[];
+    undoButton?: {
+      readonly state: 'loading' | 'error' | 'empty' | 'ready';
+      readonly enabled: boolean;
+      readonly retryableError: boolean;
+      readonly title: string;
+      readonly depth: number;
+      readonly summary: string | null;
+      readonly inFlight: boolean;
+      readonly shortcutLabel: string | null;
+    } | null;
+    onRetryUndoState?: () => void | Promise<void>;
     snapshot: RepoSnapshot | null;
     refs: RefTreeSnapshot | null;
     upstreamStatus?: SyncUpstreamStatus & PushUpstreamStatus;
@@ -99,6 +110,8 @@
     buttonDescriptors,
     leadingButtonDescriptors,
     trailingButtonDescriptors,
+    undoButton = null,
+    onRetryUndoState = undefined,
     snapshot,
     refs,
     upstreamStatus = undefined,
@@ -191,6 +204,57 @@
           {/if}
         </button>
       {/each}
+
+      {#if undoButton !== null}
+        <button
+          type="button"
+          class={[
+            'toolbar-btn',
+            undoButton.state === 'error' && 'toolbar-btn-undo-error',
+          ]}
+          data-testid="toolbar-btn-undo"
+          data-action-id={TOOLBAR_ACTION_IDS.UNDO}
+          data-can-undo={undoButton.enabled ? 'true' : 'false'}
+          data-undo-state={undoButton.state}
+          data-undo-depth={undoButton.depth}
+          disabled={!undoButton.enabled && !undoButton.retryableError}
+          aria-disabled={!undoButton.enabled && !undoButton.retryableError
+            ? 'true'
+            : undefined}
+          aria-busy={undoButton.inFlight || undoButton.state === 'loading'
+            ? 'true'
+            : undefined}
+          aria-label={undoButton.title}
+          title={undoButton.title}
+          onclick={() => {
+            if (undoButton.retryableError) {
+              void onRetryUndoState?.();
+              return;
+            }
+            onButtonClick(TOOLBAR_ACTION_IDS.UNDO);
+          }}
+        >
+          <svg
+            class="toolbar-btn-icon"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M5.25 4.25 2.5 7l2.75 2.75" />
+            <path d="M3 7h6.25a4 4 0 1 1 0 8H7" />
+          </svg>
+          <span class="toolbar-btn-label toolbar-btn-label-collapsible">
+            {undoButton.state === 'error' ? '重试撤销' : '撤销'}
+          </span>
+          {#if undoButton.inFlight || undoButton.state === 'loading'}
+            <span class="btn-busy-dot" aria-hidden="true">…</span>
+          {/if}
+        </button>
+      {/if}
     </div>
 
     {#key `${snapshot?.repoId ?? '__no_repo__'}:${selectionGeneration}`}
@@ -422,6 +486,11 @@
 
   .toolbar-btn-primary {
     border-color: var(--accent-primary);
+  }
+
+  .toolbar-btn-undo-error {
+    border-color: var(--branch-notice-error-border);
+    color: var(--branch-notice-error-text);
   }
 
   .toolbar-btn-icon {

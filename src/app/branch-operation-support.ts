@@ -77,6 +77,8 @@ export interface BranchOperationDeps {
     options?: LoadRefsOptions,
   ) => Promise<RefTreeSnapshot | null>;
   rescanRepoSnapshot: (repoId: string) => Promise<RepoSnapshot>;
+  /** 写操作完成后按原仓库与会话代次补发撤销摘要查询（防止先广播快照后入栈竞态，W1B-R1-P1-02） */
+  refreshUndoStateForSession?: (repoId: string, capturedGen: number) => void;
   switchToWorkingCopyView: () => void;
   closeAllBranchDialogs: () => void;
   clearBranchDefaultStartPoint: () => void;

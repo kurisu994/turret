@@ -56,6 +56,7 @@ export function createShellBranchOperations(deps: ShellBranchOperationsDeps) {
     applyTransactionalRepoAndRefs: repoPipeline.applyTransactionalRepoAndRefs,
     loadRefsForActiveRepo: repoPipeline.loadRefsForActiveRepo,
     rescanRepoSnapshot: repoPipeline.rescanRepoSnapshot,
+    refreshUndoStateForSession: repoPipeline.refreshUndoStateForSession,
     switchToWorkingCopyView: deps.switchToWorkingCopyView,
     closeAllBranchDialogs: () => {
       ui.resetBranchCreateDialogState();

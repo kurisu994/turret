@@ -39,6 +39,10 @@ export interface NativeMenuSyncInput {
   canCheckoutBranchNow: boolean;
   canNewTagNow?: boolean;
   canManageRemotesNow?: boolean;
+  /** 20C.3 当前仓库是否具备可撤销栈顶条目且允许打开撤销预览 */
+  canUndoNow?: boolean;
+  /** 20C.3 撤销预览对话框是否正处于打开态（打开期间同时禁用 file.open_repo 等切换仓库/上下文菜单动作，W1B-R1-P0-01） */
+  isUndoPreviewOpen?: boolean;
   /** 是否有模态确认框打开（打开期间阻断全部背景写菜单项，R2-P1-07） */
   isModalOpen?: boolean;
   /** 当前活跃仓库是否处于前端或后端恢复锁（恢复期间阻断全部工作区写菜单项并保留 Refresh 可用，R2-P1-07） */
@@ -54,13 +58,31 @@ export interface NativeMenuSyncInput {
   isCheckedFallback: (actionId: string) => boolean;
 }
 
+/** 模态对话框（含撤销预览）打开期间须同步禁用、禁止创建下层模态框或切换视图上下文的原生菜单动作集合（W1B-R1-P0-01） */
+const MODAL_BLOCKED_CONTEXT_ACTION_IDS: ReadonlySet<string> = new Set([
+  'repo.open_quickly',
+  'file.clone_repo',
+  'app.settings',
+  'window.bookmarks',
+  'view.working_copy',
+  'view.history',
+  'view.stashes',
+]);
+
+/** 撤销预览打开期间额外禁止切换仓库上下文的原生菜单动作集合（保留既有分支/标签弹窗切仓测试兼容，W1B-R1-P0-01） */
+const UNDO_PREVIEW_BLOCKED_ACTION_IDS: ReadonlySet<string> = new Set([
+  'file.open_repo',
+]);
+
 /** 构建原生菜单同步载荷并序列化为去重指纹 */
 export function buildNativeMenuSyncPayload(input: NativeMenuSyncInput): {
   repoId: string | null;
   serialized: string;
 } {
   const snap = input.snapshot;
-  const writeBlocked = input.isModalOpen === true || input.needsRecovery === true;
+  const undoPreviewOpen = input.isUndoPreviewOpen === true;
+  const modalBlocked = input.isModalOpen === true || undoPreviewOpen;
+  const writeBlocked = modalBlocked || input.needsRecovery === true;
   const syncBlocked =
     input.isSyncWriteBlocked !== undefined
       ? input.isSyncWriteBlocked === true || input.needsRecovery === true
@@ -183,6 +205,22 @@ export function buildNativeMenuSyncPayload(input: NativeMenuSyncInput): {
       return {
         ...item,
         enabled: item.enabled && canManage && !writeBlocked,
+      };
+    }
+    if (item.id === 'edit.undo') {
+      const canUndo = input.canUndoNow === true;
+      return {
+        ...item,
+        enabled: item.enabled && canUndo && !writeBlocked,
+      };
+    }
+    if (
+      (modalBlocked && MODAL_BLOCKED_CONTEXT_ACTION_IDS.has(item.id)) ||
+      (undoPreviewOpen && UNDO_PREVIEW_BLOCKED_ACTION_IDS.has(item.id))
+    ) {
+      return {
+        ...item,
+        enabled: false,
       };
     }
     return item;

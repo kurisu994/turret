@@ -44,6 +44,11 @@ export interface SnapshotSyncControllerDeps {
     repoId: string,
     expectedGen: number,
   ) => Promise<unknown>;
+  /** 快照刷新或切换活跃仓库后同步当前仓库的撤销栈摘要状态（20C.3） */
+  syncUndoForSnapshot?: (
+    nextSnap: RepoSnapshot,
+    switchedRepo: boolean,
+  ) => void;
   bumpHistoryRefreshSeq: () => void;
   bumpStashRefreshSeq?: () => void;
   setHistoryRefName: (ref: string | null) => void;
@@ -182,6 +187,7 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
         }
       }
       void deps.loadAndRestoreRepoLayout(nextSnap.repoId, repoStore.selectionGeneration);
+      deps.syncUndoForSnapshot?.(nextSnap, true);
     } else {
       // 同仓刷新同样同步 draftStore 元数据与 HEAD OID，确保位于 History/Bookmarks 视图时也能及时作废过期 Amend 基准
       draftStore.syncRepoSnapshot(nextSnap);
@@ -234,6 +240,9 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
             repoStore.selectionGeneration,
           );
         }
+      }
+      if (options?.refreshFailed !== true) {
+        deps.syncUndoForSnapshot?.(nextSnap, false);
       }
     }
   }

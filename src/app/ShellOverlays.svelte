@@ -4,6 +4,7 @@
   import { normalizeCommandError } from '$lib/ipc';
   import { repoStore } from '$stores/repo.svelte';
   import { settingsStore } from '$stores/settings.svelte';
+  import { undoStore } from '$stores/undo.svelte';
   import CloneDialog from '../components/bookmarks/CloneDialog.svelte';
   import OpenQuickly, {
     type OpenQuicklyOpenResult,
@@ -20,6 +21,7 @@
   import RemoteDialog from '../components/sidebar/RemoteDialog.svelte';
   import TagDialog from '../components/sidebar/TagDialog.svelte';
   import Stash from '../components/toolbar/Stash.svelte';
+  import UndoPreview from '../components/working-copy/UndoPreview.svelte';
   import type { AppAiConfigController } from './ai-config';
   import BranchOpDialog from './BranchOpDialog.svelte';
   import type { ShellBranchOperations } from './branch-operations-bundle';
@@ -323,6 +325,76 @@
       if (isCurrentSubmit()) {
         revertAbortSubmitting = false;
       }
+    }
+  }
+
+  /** 确认执行本地撤销恢复，并在成功后同步快照、历史/贮藏视图与中文反馈提示；若命中写后恢复/部分恢复则接入按仓恢复锁（20C.3 / W1B-R1-P1-01） */
+  async function handleConfirmUndo(): Promise<void> {
+    if (
+      undoStore.executing ||
+      shellDerived.activeRepoNeedsRecovery ||
+      shellDerived.isAnyOperationBusy
+    ) {
+      return;
+    }
+    const capturedRepoId = repoStore.activeRepoId;
+    const capturedGen = repoStore.selectionGeneration;
+    const result = await undoStore.executeUndo({
+      expectedStateVersion: undoStore.preview?.observedStateVersion,
+      expectedIndexVersion: undoStore.preview?.observedIndexVersion,
+      onRecoveryRequired: ({ repoId, selectionGeneration, error, inspection }) => {
+        if (!isMounted) {
+          return;
+        }
+        repoPipeline.markRepoNeedsRecoveryForUndo({
+          repoId,
+          generation: selectionGeneration,
+          reason: inspection.reason || error.message,
+          error,
+          partialRecovery: inspection.partialRecovery,
+          headRollbackFailed: inspection.headRollbackFailed,
+        });
+      },
+      onExecuted: (response) => {
+        if (!isMounted || repoStore.activeRepoId !== response.snapshot.repoId) {
+          return;
+        }
+        repoPipeline.handleIncomingSnapshot(response.snapshot, {
+          verifiedCurrentWindowOwner: true,
+        });
+        ui.historyRefreshSeq += 1;
+        ui.stashRefreshSeq += 1;
+        void undoStore.refreshUndoState(response.snapshot.repoId);
+        ui.setShellNotice({
+          level: 'success',
+          category: 'success',
+          title: '本地撤销已完成',
+          message: response.overwroteExternalChanges
+            ? `已撤销「${response.summary}」（已按确认覆盖外部二次修改）。`
+            : `已撤销「${response.summary}」。`,
+          nextStep:
+            response.remainingUndoCount > 0
+              ? `当前仓库仍可继续撤销 ${response.remainingUndoCount} 步本地操作。`
+              : null,
+        });
+      },
+    });
+    if (
+      result.responseMismatch &&
+      result.error !== null &&
+      capturedRepoId !== null &&
+      isMounted &&
+      repoPipeline.isSameActiveRepoSession(capturedRepoId, capturedGen)
+    ) {
+      ui.setShellNotice({
+        level: 'error',
+        category: 'error',
+        title: '撤销响应归属校验失败',
+        message: result.error.message,
+        nextStep: '已拒绝回写本地撤销栈，正在重新核对仓库快照与撤销状态。',
+        errorCode: result.error.code,
+      });
+      void repoPipeline.rescanRepoSnapshot(capturedRepoId).catch(() => {});
     }
   }
 
@@ -667,6 +739,45 @@
         }
       : undefined}
     onClose={activeTagDialogCloseHandler}
+  />
+{/if}
+
+<!-- 20C.3 仓库级本地撤销预览对话框（仅在用户确认后才执行写入；取消与 Esc 零写入不消耗备份） -->
+{#if undoStore.previewOpen}
+  <UndoPreview
+    open={undoStore.previewOpen}
+    repoName={shellDerived.activeRepoLabel}
+    headBranch={repoStore.snapshot?.headBranch ?? null}
+    topEntry={undoStore.topEntry}
+    previewLoading={undoStore.previewLoading}
+    preview={undoStore.preview}
+    previewError={undoStore.previewError}
+    executing={undoStore.executing}
+    executeError={undoStore.executeError}
+    staleNotice={undoStore.staleNotice}
+    overwriteConfirmed={undoStore.overwriteConfirmed}
+    needsRecovery={shellDerived.activeRepoNeedsRecovery}
+    recoveryReason={shellDerived.activeRepoRecoveryReason}
+    externalBusy={shellDerived.isAnyOperationBusy && !undoStore.executing}
+    onOverwriteConfirmedChange={(confirmed) => {
+      undoStore.setOverwriteConfirmed(confirmed);
+    }}
+    onConfirm={() => void handleConfirmUndo()}
+    onRefreshPreview={() => {
+      const activeSnap =
+        repoStore.snapshot !== null &&
+        repoStore.snapshot.repoId === repoStore.activeRepoId
+          ? repoStore.snapshot
+          : null;
+      void undoStore.refreshUndoPreview({
+        baselineStateVersion: activeSnap?.stateVersion ?? null,
+        baselineIndexVersion: activeSnap?.indexVersion ?? null,
+      });
+    }}
+    onCancel={() => {
+      undoStore.closeUndoPreview();
+      ui.activeToolbarController?.clearActionDedup?.('edit.undo');
+    }}
   />
 {/if}
 

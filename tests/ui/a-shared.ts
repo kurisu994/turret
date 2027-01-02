@@ -20,6 +20,7 @@ import {
 } from '$lib/actions';
 import * as ipcLibModule from '$lib/ipc';
 import * as ipcM11LibModule from '$lib/ipc_m11';
+import * as ipcM2LibModule from '$lib/ipc_m2';
 import * as BookmarksModule from '../../src/components/bookmarks/Bookmarks.svelte';
 import * as OpenQuicklyModule from '../../src/components/bookmarks/OpenQuickly.svelte';
 import * as CommitListModule from '../../src/components/commit-list/CommitList.svelte';
@@ -45,6 +46,7 @@ import * as focusStoreModule from '$stores/focus.svelte';
 import * as layoutStoreModule from '$stores/layout.svelte';
 import * as repoStoreModule from '$stores/repo.svelte';
 import * as settingsStoreModule from '$stores/settings.svelte';
+import * as undoStoreModule from '$stores/undo.svelte';
 import * as shikiWorkerModule from '../../src/components/diff-viewer/shiki.worker';
 import { PRODUCTION_SOURCE_TS_MODULES } from './source-modules';
 import * as AppModule from '../../src/App.svelte';
@@ -4287,12 +4289,14 @@ export async function compileClientSvelteComponent<
     '$lib/actions': actionsLibModule,
     '$lib/ipc': ipcLibModule,
     '$lib/ipc_m11': ipcM11LibModule,
+    '$lib/ipc_m2': ipcM2LibModule,
     '$stores/actions.svelte': actionsStoreModule,
     '$stores/draft.svelte': draftStoreModule,
     '$stores/focus.svelte': focusStoreModule,
     '$stores/layout.svelte': layoutStoreModule,
     '$stores/repo.svelte': repoStoreModule,
     '$stores/settings.svelte': settingsStoreModule,
+    '$stores/undo.svelte': undoStoreModule,
     '@tanstack/svelte-virtual': TanstackVirtualModule,
   };
 

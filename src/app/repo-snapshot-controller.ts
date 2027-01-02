@@ -175,6 +175,8 @@ export interface RepoSnapshotControllerDeps {
       } | null;
     },
   ) => Promise<RefTreeSnapshot | null>;
+  /** 写后恢复解锁完成后按仓库与会话代次补发一次撤销栈摘要同步（W1B-R1-P1-01） */
+  refreshUndoStateForSession?: (repoId: string, capturedGen: number) => void;
   nextOperationId: (prefix: string) => string;
   invokeRefreshRepoSnapshot: (repoId: string) => Promise<RepoSnapshot>;
 }
@@ -1414,6 +1416,7 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
             !deps.repoOperationState.isRepoNeedsRecovery(nextSnap.repoId, gen)
           ) {
             repoStore.setError(null);
+            deps.refreshUndoStateForSession?.(nextSnap.repoId, gen);
             deps.setNotice(
               `仓库状态与引用树已刷新恢复 (state v${nextSnap.stateVersion})，可继续执行分支操作。`,
             );
@@ -1652,6 +1655,7 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
               !deps.repoOperationState.isRepoNeedsRecovery(repoId, gen)
             ) {
               repoStore.setError(null);
+              deps.refreshUndoStateForSession?.(repoId, gen);
               deps.setNotice(
                 `仓库状态、引用树与远端配置已刷新恢复 (state v${refreshed.stateVersion})，可继续执行仓库与远端操作。`,
               );

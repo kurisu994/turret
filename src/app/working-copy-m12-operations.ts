@@ -65,6 +65,11 @@ export interface WorkingCopyM12OperationsDeps {
     switchedRepo: boolean,
     options?: { skipRefsReload?: boolean },
   ) => void;
+  /** 写操作完成后按原仓库与会话代次补发撤销摘要查询（防止先广播快照后入栈竞态，W1B-R1-P1-02） */
+  readonly refreshUndoStateForSession?: (
+    repoId: string,
+    capturedGen: number,
+  ) => void;
   readonly sanitizeToolbarError?: (error: CommandError) => CommandError;
   /** 可选当前活跃模态状态查询（R2-P1-07） */
   readonly getActiveModalState?: () => ActiveWorkingCopyModalState;
@@ -238,6 +243,8 @@ export function createWorkingCopyM12Operations(
           generation: capturedGen,
           minLockSeq: initiatedLockSeq,
         });
+      } else {
+        deps.refreshUndoStateForSession?.(targetRepoId, capturedGen);
       }
       activityController.completeTask(task.taskId, {
         message: `${actionLabel} 完成 (state v${nextSnap.stateVersion})`,
@@ -346,6 +353,9 @@ export function createWorkingCopyM12Operations(
             generation: capturedGen,
             minLockSeq: initiatedLockSeq,
           });
+        }
+        if (!applied) {
+          deps.refreshUndoStateForSession?.(targetRepoId, capturedGen);
         }
       }
 

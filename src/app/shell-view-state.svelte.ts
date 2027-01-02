@@ -12,6 +12,7 @@ import type { RemoteDialogRequest } from '../components/sidebar/remotes-model';
 import type { TagDialogRequest } from '../components/sidebar/tags-model';
 import type { VerticalSplitterKind } from '$stores/layout.svelte';
 import { repoStore } from '$stores/repo.svelte';
+import { undoStore } from '$stores/undo.svelte';
 import type { DiffViewMode } from '../components/diff-viewer/diffViewerModel';
 import type { BranchStartPointKind } from '../components/toolbar/Branch.types';
 import type { ToolbarController } from '../components/toolbar/Toolbar.types';
@@ -519,17 +520,18 @@ export class ShellViewState {
     );
   }
 
-  /** 判断当前是否存在阻断普通远端同步（Fetch / Pull / Push）的危险确认模态（含工作副本丢弃、Wave 3B/4B 模态与 New Branch 模态） */
+  /** 判断当前是否存在阻断普通远端同步（Fetch / Pull / Push）的危险确认模态（含工作副本丢弃、Wave 3B/4B 模态、撤销预览与 New Branch 模态） */
   isSyncBlockingModalOpen(): boolean {
     return (
       this.isWorkingCopyDiscardModalOpen() ||
       this.isWave3DangerousModalOpen() ||
       this.isWave4ModalOpen() ||
-      this.branchCreateDialogOpen
+      this.branchCreateDialogOpen ||
+      undoStore.previewOpen
     );
   }
 
-  /** 判断当前是否存在打开的模态对话框（供全局快捷键与焦点系统抑制底层工作区热键） */
+  /** 判断当前是否存在打开的模态对话框（供全局快捷键与焦点系统抑制底层工作区热键，含 20C.3 撤销预览对话框） */
   isModalOpen(): boolean {
     return (
       this.openQuicklyOpen ||
@@ -545,7 +547,8 @@ export class ShellViewState {
       this.revertAbortDialogOpen ||
       this.forcePushDialogOpen ||
       this.remoteDialog !== null ||
-      this.tagDialog !== null
+      this.tagDialog !== null ||
+      undoStore.previewOpen
     );
   }
 

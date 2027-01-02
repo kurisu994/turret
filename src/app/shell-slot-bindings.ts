@@ -14,6 +14,7 @@ import { actionsStore } from '$stores/actions.svelte';
 import { draftStore } from '$stores/draft.svelte';
 import type { FocusStore } from '$stores/focus.svelte';
 import { repoStore } from '$stores/repo.svelte';
+import { undoStore } from '$stores/undo.svelte';
 import type { DiffViewMode } from '../components/diff-viewer/diffViewerModel';
 import type {
   HunkActionFeedback,
@@ -101,6 +102,34 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
       return;
     }
     ui.openStashSaveDialog();
+  };
+  const onUndoAction = (): void => {
+    // W1B-R1-P2-01 / W1B-R1-P1-03：将打开撤销预览与等待响应解耦，并同步传入当前快照版本基线
+    if (!shellDerived.canUndoNow) {
+      return;
+    }
+    const activeSnap =
+      repoStore.snapshot !== null &&
+      repoStore.snapshot.repoId === repoStore.activeRepoId
+        ? repoStore.snapshot
+        : null;
+    void undoStore.openUndoPreview({
+      baselineStateVersion: activeSnap?.stateVersion ?? null,
+      baselineIndexVersion: activeSnap?.indexVersion ?? null,
+    });
+  };
+  const onRetryUndoState = (): void => {
+    // W1B-R1-P2-06：摘要查询失败态提供直接重新查询入口
+    const activeId = repoStore.activeRepoId;
+    if (
+      activeId === null ||
+      shellDerived.isModalOpen ||
+      shellDerived.isAnyOperationBusy ||
+      shellDerived.activeRepoNeedsRecovery
+    ) {
+      return;
+    }
+    void undoStore.refreshUndoState(activeId);
   };
   const onOpenForcePushDialog = (): void => {
     if (
@@ -567,6 +596,30 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     get canCheckoutBranch() {
       return shellDerived.canCheckoutBranchNow;
     },
+    get canUndo() {
+      return shellDerived.canUndoNow;
+    },
+    get undoDepth() {
+      return shellDerived.undoDepth;
+    },
+    get undoSummary() {
+      return shellDerived.undoTopEntry?.summary ?? null;
+    },
+    get undoStateLoading() {
+      return shellDerived.undoStateLoading;
+    },
+    get undoStateError() {
+      return shellDerived.undoStateError;
+    },
+    get undoStateStatus() {
+      return shellDerived.undoStateStatus;
+    },
+    get undoTooltip() {
+      return shellDerived.undoButtonTooltip;
+    },
+    get isUndoPreviewOpen() {
+      return shellDerived.undoPreviewOpen;
+    },
     get isModalOpen() {
       return shellDerived.isModalOpen;
     },
@@ -597,6 +650,8 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     onNewBranchAction,
     onCheckoutBranchAction: branchOps.openCheckoutBranchDialog,
     onStashSaveAction,
+    onUndoAction,
+    onRetryUndoState,
     onOpenForcePushDialog,
     get canForcePushWithLease() {
       return (

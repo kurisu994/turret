@@ -54,6 +54,32 @@ export function detectKeyboardPlatform(): KeyboardPlatform {
   return /Mac|iPhone|iPad|iPod/i.test(source) ? 'macos' : 'windows';
 }
 
+/**
+ * 判定输入事件是否需要在撤销快捷键上回退至物理键位 `KeyZ`（W1B-R1-P2-02）：
+ * - 仅限定于纯主修饰键撤销组合（macOS Cmd+KeyZ / Windows Ctrl+KeyZ，不含 Shift/Alt），不改变其他快捷键行为；
+ * - 仅当 `event.key` 不可用（缺失、空白、`Unidentified`/`Dead`/`Process` 或非可见 ASCII 字符如俄语 `я`）时才回退至 `'Z'`；
+ * - 有效拉丁字符（如 QWERTZ 下 `key='y', code='KeyZ'`）保留原始 `event.key`，绝不误触发撤销或拦截原生重做。
+ */
+function shouldFallbackToUndoPhysicalKey(
+  input: Exclude<KeyboardInput, string>,
+  platform: KeyboardPlatform,
+): boolean {
+  if (input.code !== 'KeyZ' || input.altKey === true || input.shiftKey === true) {
+    return false;
+  }
+  const hasPrimaryUndoMod =
+    platform === 'macos'
+      ? input.metaKey === true && input.ctrlKey !== true
+      : input.ctrlKey === true && input.metaKey !== true;
+  if (!hasPrimaryUndoMod || input.key === ' ') {
+    return false;
+  }
+  const rawKey = typeof input.key === 'string' ? input.key.trim() : '';
+  const isPrintableAsciiSingleChar =
+    rawKey.length === 1 && rawKey >= '!' && rawKey <= '~';
+  return !isPrintableAsciiSingleChar;
+}
+
 /** 将快捷键字符串或类 KeyboardEvent 对象归一化为与 ACTION_CATALOG 一致的表达式 */
 export function formatKeyboardInputShortcut(
   input: KeyboardInput,
@@ -64,11 +90,12 @@ export function formatKeyboardInputShortcut(
     return normalized.length > 0 ? normalized : null;
   }
 
-  if (!input.key && input.code !== 'Space') {
+  if (input.key && IGNORED_MODIFIER_KEYS.has(input.key)) {
     return null;
   }
 
-  if (IGNORED_MODIFIER_KEYS.has(input.key)) {
+  const fallbackUndoPhysicalKey = shouldFallbackToUndoPhysicalKey(input, platform);
+  if (!input.key && input.code !== 'Space' && !fallbackUndoPhysicalKey) {
     return null;
   }
 
@@ -96,7 +123,12 @@ export function formatKeyboardInputShortcut(
     parts.push('Shift');
   }
 
-  let keyToken = input.key === ' ' || input.code === 'Space' ? 'Space' : input.key;
+  let keyToken =
+    input.key === ' ' || input.code === 'Space'
+      ? 'Space'
+      : fallbackUndoPhysicalKey
+        ? 'Z'
+        : input.key;
   // macOS 按住 Option(Alt) 时字符键会被映射成特殊符号，按物理键位 code 还原字母和数字
   if (input.altKey && input.code) {
     const keyMatch = /^Key([A-Z])$/.exec(input.code);

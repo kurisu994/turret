@@ -6,6 +6,7 @@ import {
 } from '$lib/ipc';
 import type { FocusStore } from '$stores/focus.svelte';
 import { repoStore } from '$stores/repo.svelte';
+import { undoStore } from '$stores/undo.svelte';
 import type { ActivityController } from './activity-types';
 import type { AiActivityCoordinator } from './ai-activity-coordinator';
 import type { AppAiConfigController } from './ai-config';
@@ -54,6 +55,69 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     targetRepoId: string,
     capturedGen: number,
   ): boolean => ui.isSameActiveRepoSession(targetRepoId, capturedGen);
+
+  /**
+   * 按原仓库与会话代次补发一次撤销栈摘要查询（W1B-R1-P1-02 / P1-01）：
+   * - 解决写操作后端先广播快照、后入栈导致同版本快照被单调性跳过而未刷新撤销摘要的竞态窗口；
+   * - 仅在仍归属原仓库与原会话代次且当前未处于撤销执行中时发起，防止跨仓污染或干扰正在完成的撤销执行。
+   */
+  const refreshUndoStateForSession = (
+    targetRepoId: string,
+    capturedGen: number,
+  ): void => {
+    if (!isSameActiveRepoSession(targetRepoId, capturedGen)) {
+      return;
+    }
+    if (
+      undoStore.activeRepoId !== targetRepoId ||
+      undoStore.activeSelectionGeneration !== capturedGen
+    ) {
+      undoStore.setActiveRepo(targetRepoId, {
+        selectionGeneration: capturedGen,
+        refresh: false,
+      });
+    }
+    if (undoStore.getRepoState(targetRepoId).executing) {
+      return;
+    }
+    void undoStore.refreshUndoState(targetRepoId);
+  };
+
+  /**
+   * 撤销执行命中写后恢复/部分恢复/回滚失败错误时接入现有按仓恢复锁与中文告警通知（W1B-R1-P1-01）：
+   * - 仅在仍归属原仓库与原会话代次时施加工作副本恢复锁，防止旧会话迟到错误覆盖新会话；
+   * - 恢复锁解锁后由恢复刷新链路同步重拉快照与权威撤销栈。
+   */
+  const markRepoNeedsRecoveryForUndo = (params: {
+    readonly repoId: string;
+    readonly generation: number;
+    readonly reason: string;
+    readonly error: CommandError;
+    readonly partialRecovery?: boolean;
+    readonly headRollbackFailed?: boolean;
+  }): void => {
+    if (!isSameActiveRepoSession(params.repoId, params.generation)) {
+      return;
+    }
+    repoOperationState.markRepoNeedsRecovery(params.repoId, params.reason, {
+      scope: 'working_copy',
+      generation: params.generation,
+    });
+    const title = params.headRollbackFailed
+      ? '本地撤销回滚失败（需刷新恢复）'
+      : params.partialRecovery
+        ? '本地撤销部分恢复（需刷新恢复）'
+        : '本地撤销需要刷新恢复';
+    ui.setShellNotice({
+      level: 'error',
+      category: 'error',
+      title,
+      message: params.reason,
+      nextStep:
+        '已锁定仓库写入口并清除旧撤销预览，请点击顶部「刷新恢复」或工具栏「刷新」核对仓库与撤销栈最新状态，切勿重复执行已落盘的撤销。',
+      errorCode: params.error.code,
+    });
+  };
 
   const refsLoader = createRefsLoader({
     isSameActiveRepoSession,
@@ -117,6 +181,33 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     resetRemotesTagsForRepoSwitch: remotesTagsLoader.resetForRepoSwitch,
     loadRemotesForActiveRepo: remotesTagsLoader.loadRemotesForActiveRepo,
     loadTagsForActiveRepo: remotesTagsLoader.loadTagsForActiveRepo,
+    syncUndoForSnapshot: (nextSnap, switchedRepo) => {
+      if (switchedRepo) {
+        undoStore.setActiveRepo(nextSnap.repoId, {
+          selectionGeneration: repoStore.selectionGeneration,
+          refresh: true,
+          snapshot: nextSnap,
+        });
+      } else {
+        if (
+          undoStore.activeRepoId !== nextSnap.repoId ||
+          undoStore.activeSelectionGeneration !== repoStore.selectionGeneration
+        ) {
+          undoStore.setActiveRepo(nextSnap.repoId, {
+            selectionGeneration: repoStore.selectionGeneration,
+            refresh: false,
+            snapshot: nextSnap,
+          });
+        }
+        // W1B-R1-P1-03：收到更新版本快照时立即作废旧预览与覆盖勾选并重新预览；执行期间记录版本推进并跳过中断
+        const snapshotUpdate = undoStore.handleRepoSnapshotUpdated(nextSnap, {
+          selectionGeneration: repoStore.selectionGeneration,
+        });
+        if (!snapshotUpdate.skippedWhileExecuting) {
+          void undoStore.refreshUndoState(nextSnap.repoId);
+        }
+      }
+    },
     bumpHistoryRefreshSeq: () => {
       ui.historyRefreshSeq += 1;
     },
@@ -178,6 +269,7 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
       ui.pendingManualRefresh = next;
     },
     loadRefsForActiveRepo: refsLoader.loadRefsForActiveRepo,
+    refreshUndoStateForSession,
     nextOperationId: (prefix) => generateUniqueOperationId(prefix),
     invokeRefreshRepoSnapshot: deps.invokeRefreshRepoSnapshot,
   });
@@ -190,6 +282,7 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     rescanRepoSnapshot: repoSnapshot.rescanRepoSnapshot,
     rescanRepoSnapshotWithStatus: repoSnapshot.rescanRepoSnapshotWithStatus,
     syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
+    refreshUndoStateForSession,
     sanitizeToolbarError: deps.sanitizeToolbarError,
     getActiveModalState: () => ({
       anyModalOpen: ui.isModalOpen(),
@@ -207,7 +300,8 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
         ui.revertAbortDialogOpen ||
         ui.forcePushDialogOpen ||
         ui.remoteDialog !== null ||
-        ui.tagDialog !== null,
+        ui.tagDialog !== null ||
+        undoStore.previewOpen,
     }),
   });
 
@@ -218,6 +312,7 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     isSameActiveRepoSession,
     rescanRepoSnapshot: repoSnapshot.rescanRepoSnapshot,
     syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
+    refreshUndoStateForSession,
     bumpStashRefreshSeq: () => {
       ui.stashRefreshSeq += 1;
     },
@@ -242,6 +337,7 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     rescanRepoSnapshot: repoSnapshot.rescanRepoSnapshot,
     loadRefsForActiveRepo: refsLoader.loadRefsForActiveRepo,
     syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
+    refreshUndoStateForSession,
     bumpHistoryRefreshSeq: () => {
       ui.historyRefreshSeq += 1;
     },
@@ -285,6 +381,7 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     executeRepoCommit: repoWrite.executeRepoCommit,
     rescanRepoSnapshot: repoSnapshot.rescanRepoSnapshot,
     loadRefsForActiveRepo: refsLoader.loadRefsForActiveRepo,
+    refreshUndoStateForSession,
     bumpHistoryRefreshSeq: () => {
       ui.historyRefreshSeq += 1;
     },
@@ -417,6 +514,8 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
         !repoOperationState.isRepoNeedsRecovery(repoId, capturedGen)
       ) {
         repoStore.setError(null);
+        // W1B-R1-P1-01：写后恢复解锁完成后重新同步权威撤销栈，确保与最新快照保持一致
+        refreshUndoStateForSession(repoId, capturedGen);
         ui.setShellNotice({
           level: 'success',
           category: 'success',
@@ -541,6 +640,8 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     recoverRepoAfterBranchRefreshFailure,
     handleRepoIdentityRecover,
     handleStatusBannerRetryError,
+    refreshUndoStateForSession,
+    markRepoNeedsRecoveryForUndo,
   };
 }
 

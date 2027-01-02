@@ -29,7 +29,7 @@ export const APP_SHELL_DELIVERED_WAVES: ReadonlySet<string> = new Set([
   '12E.2',
 ]);
 
-/** 主壳放行动作白名单（统一包含 11B/11C/11D、12A.3 view.diff_split、12B.4 Stash、12D.3 Remotes 与 12E.2 Tags 动作） */
+/** 主壳放行动作白名单（统一包含 11B/11C/11D、12A.3 view.diff_split、12B.4 Stash、12D.3 Remotes、12E.2 Tags 与 20C.3 edit.undo；绝不开放仓库级 edit.redo） */
 export const APP_SHELL_DELIVERED_ACTION_IDS: ReadonlySet<string> = new Set([
   ...M11B_SHELL_DELIVERED_ACTION_IDS,
   'branch.new',
@@ -40,9 +40,10 @@ export const APP_SHELL_DELIVERED_ACTION_IDS: ReadonlySet<string> = new Set([
   'repo.stash_save',
   'remote.manage',
   'tag.new',
+  'edit.undo',
 ]);
 
-/** 原生菜单状态同步与唯一监听清单（纳入 file.clone_repo、branch.new / branch.checkout、12B.4 Stash、12D.3 Remotes 与 12E.2 Tags 动作） */
+/** 原生菜单状态同步与唯一监听清单（纳入 file.clone_repo、branch.new / branch.checkout、12B.4 Stash、12D.3 Remotes、12E.2 Tags 与 20C.3 edit.undo；绝不包含 edit.redo） */
 export const APP_SHELL_NATIVE_MENU_ACTION_IDS: readonly string[] = [
   ...M11B_NATIVE_MENU_ACTION_IDS,
   'branch.new',
@@ -52,6 +53,7 @@ export const APP_SHELL_NATIVE_MENU_ACTION_IDS: readonly string[] = [
   'repo.stash_save',
   'remote.manage',
   'tag.new',
+  'edit.undo',
 ];
 
 /** 后端窗口关闭通知事件名（用于运行期清理外部已打开窗口映射） */

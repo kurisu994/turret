@@ -50,6 +50,8 @@ export interface ToolbarExecutionGuard {
   beginHandoff(actionId: string, scopeKey?: string | null): symbol;
   consumeHandoff(actionId: string, scopeKey?: string | null): boolean;
   endHandoff(actionId: string, token: symbol, scopeKey?: string | null): void;
+  /** 清除指定动作在指定作用域的短窗去重记录（例如主动取消弹窗后允许立即重新打开，W1B-R1-P2-01） */
+  clearRecentExecution(actionId: string, scopeKey?: string | null): void;
   clearActiveLocks(scopeKey?: string | null): void;
 }
 
@@ -202,6 +204,14 @@ export function createToolbarExecutionGuard(options: {
     }
   }
 
+  function clearRecentExecution(
+    actionId: string,
+    scopeKey?: string | null,
+  ): void {
+    const normalizedScope = normalizeToolbarScopeKey(scopeKey);
+    recentExecutions.delete(makeScopedActionKey(normalizedScope, actionId));
+  }
+
   function clearActiveLocks(scopeKey?: string | null): void {
     if (scopeKey === undefined) {
       inFlightByScope.clear();
@@ -263,6 +273,7 @@ export function createToolbarExecutionGuard(options: {
     beginHandoff,
     consumeHandoff,
     endHandoff,
+    clearRecentExecution,
     clearActiveLocks,
   };
 }

@@ -102,6 +102,11 @@ export interface StashOperationsDeps {
     switchedRepo: boolean,
     options?: { skipRefsReload?: boolean },
   ) => void;
+  /** 写操作完成后按原仓库与会话代次补发撤销摘要查询（防止先广播快照后入栈竞态，W1B-R1-P1-02） */
+  readonly refreshUndoStateForSession?: (
+    repoId: string,
+    capturedGen: number,
+  ) => void;
   readonly bumpStashRefreshSeq: () => void;
   readonly bumpHistoryRefreshSeq: () => void;
   readonly switchToWorkingCopyView: () => void;
@@ -252,6 +257,8 @@ export function createStashOperations(deps: StashOperationsDeps) {
         setActive: true,
         selectionGeneration: capturedGen,
       });
+    } else {
+      deps.refreshUndoStateForSession?.(targetRepoId, capturedGen);
     }
     return sameSession;
   }

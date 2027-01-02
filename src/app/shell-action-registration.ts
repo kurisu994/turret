@@ -54,6 +54,8 @@ export interface ShellActionRegistrationDeps {
   openCheckoutBranchDialog: () => void;
   openManageRemotesDialog?: () => void;
   openNewTagDialog?: () => void;
+  canUndoNow?: () => boolean;
+  openUndoPreview?: () => void | Promise<void>;
   openCloneDialogFromAction: () => void;
   minimizeNativeWindow: () => Promise<void>;
   flushAndCloseNativeWindow: (forceDestroy: boolean) => Promise<void>;
@@ -64,6 +66,9 @@ export function buildShellActionState(deps: ShellActionRegistrationDeps): Produc
   return {
     getActiveView: () => 'working_copy',
     setActiveView: (_view) => {
+      if (deps.isModalOpen?.() === true) {
+        return;
+      }
       deps.switchToWorkingCopyView();
     },
     getDiffViewMode: () => deps.getDiffViewMode(),
@@ -80,6 +85,9 @@ export function buildShellActionState(deps: ShellActionRegistrationDeps): Produc
     },
     getSettingsOpen: () => deps.getSettingsOpen(),
     setSettingsOpen: (open) => {
+      if (open && deps.isModalOpen?.() === true) {
+        return;
+      }
       if (!open && deps.getRepoIdentitySaving()) {
         deps.setShellNotice(
           '正在保存单仓身份配置，请等待保存完成后再关闭设置面板。',
@@ -91,6 +99,9 @@ export function buildShellActionState(deps: ShellActionRegistrationDeps): Produc
     getOpenQuicklyOpen: () => deps.getOpenQuicklyOpen(),
     setOpenQuicklyOpen: (open) => {
       if (open) {
+        if (deps.isModalOpen?.() === true) {
+          return;
+        }
         deps.openOpenQuicklyPanel();
       } else {
         deps.closeOpenQuicklyPanel();
@@ -216,6 +227,9 @@ export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps)
   const unregisters: Array<() => void> = [];
   unregisters.push(
     actionsStore.registerHandler('view.history', () => {
+      if (deps.isModalOpen?.() === true) {
+        return;
+      }
       deps.switchToHistoryView();
     }),
   );
@@ -223,6 +237,9 @@ export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps)
     const switchStashes = deps.switchToStashesView;
     unregisters.push(
       actionsStore.registerHandler('view.stashes', () => {
+        if (deps.isModalOpen?.() === true) {
+          return;
+        }
         switchStashes();
       }),
     );
@@ -242,6 +259,9 @@ export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps)
   }
   unregisters.push(
     actionsStore.registerHandler('window.bookmarks', () => {
+      if (deps.isModalOpen?.() === true) {
+        return;
+      }
       deps.switchToBookmarksView();
     }),
   );
@@ -333,9 +353,25 @@ export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps)
         : () => {},
     );
   }
+  if (deps.openUndoPreview !== undefined) {
+    const openUndo = deps.openUndoPreview;
+    unregisters.push(
+      !actionsStore.hasHandler('edit.undo')
+        ? actionsStore.registerHandler('edit.undo', async () => {
+            if (isWriteBlocked() || deps.canUndoNow?.() === false) {
+              return;
+            }
+            await openUndo();
+          })
+        : () => {},
+    );
+  }
   unregisters.push(
     !actionsStore.hasHandler('file.clone_repo')
       ? actionsStore.registerHandler('file.clone_repo', () => {
+          if (deps.isModalOpen?.() === true) {
+            return;
+          }
           deps.openCloneDialogFromAction();
         })
       : () => {},

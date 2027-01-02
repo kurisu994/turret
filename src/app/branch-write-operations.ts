@@ -105,6 +105,9 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         invalidateHistory: true,
         initiatedLockSeq,
       });
+      if (!applied.snapshotApplied) {
+        deps.refreshUndoStateForSession?.(targetRepoId, capturedGen);
+      }
 
       if (applied.snapshotApplied && isSameActiveRepoSession(targetRepoId, capturedGen)) {
         // P2-06：仅清理当前仓库同源的旧 branch_create 错误横幅，不误清其他并发操作或跨仓错误
@@ -292,6 +295,9 @@ export function createBranchWriteOperations(deps: BranchOperationDeps) {
         invalidateHistory: true,
         initiatedLockSeq,
       });
+      if (!applied.snapshotApplied) {
+        deps.refreshUndoStateForSession?.(targetRepoId, capturedGen);
+      }
       const sameSessionAfterApply =
         applied.snapshotApplied &&
         isSameActiveRepoSession(targetRepoId, capturedGen);

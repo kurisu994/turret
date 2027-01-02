@@ -117,14 +117,19 @@ export interface BookmarkCloneWorkflowDeps {
     options?: { verifiedCurrentWindowOwner?: boolean },
   ) => void;
   getActiveRepoLabel: () => string | null;
+  /** 当前是否存在已打开的模态对话框（打开期间阻断再次创建 OpenQuickly/Clone 下层模态，W1B-R1-P0-01） */
+  isModalOpen?: () => boolean;
 }
 
 /** 创建书签与 Clone 仓库工作流控制器 */
 export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
   let cloneBookmarksRefreshSeq = 0;
 
-  /** 打开 Open Quickly 快速切换仓库模态面板（递增会话代次以隔离旧关闭/打开回调，R1-P2-02） */
+  /** 打开 Open Quickly 快速切换仓库模态面板（递增会话代次以隔离旧关闭/打开回调，R1-P2-02；执行前二次检查模态互斥，W1B-R1-P0-01） */
   function openOpenQuicklyPanel(): void {
+    if (deps.isModalOpen?.() === true) {
+      return;
+    }
     deps.setOpenQuicklyGeneration(deps.getOpenQuicklyGeneration() + 1);
     deps.setOpenQuicklyOpen(true);
   }
@@ -365,8 +370,11 @@ export function createBookmarkCloneWorkflow(deps: BookmarkCloneWorkflowDeps) {
     );
   }
 
-  /** Bookmarks 面板或原生菜单 / 快捷键触发 Clone 仓库入口时的统一回调（进行中不重复覆盖重置） */
+  /** Bookmarks 面板或原生菜单 / 快捷键触发 Clone 仓库入口时的统一回调（进行中或已有模态打开时不重复覆盖/叠加，W1B-R1-P0-01） */
   function handleBookmarksRequestClone(request: BookmarkCloneRequest): void {
+    if (deps.isModalOpen?.() === true) {
+      return;
+    }
     if (deps.getActiveCloneCloseCoordinator()?.isActive()) {
       return;
     }

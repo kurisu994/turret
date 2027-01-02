@@ -37,6 +37,7 @@ export const TOOLBAR_ACTION_IDS = {
   NEW_BRANCH: 'branch.new',
   CHECKOUT_BRANCH: 'branch.checkout',
   STASH_SAVE: 'repo.stash_save',
+  UNDO: 'edit.undo',
 } as const;
 
 /** 工具栏固定展示的动作顺序（含 10E.3 已交付动作与后续波次禁用占位项） */
@@ -313,6 +314,8 @@ export interface ToolbarController {
   /** 独立的非响应式原生菜单绑定状态查询，避免在 Svelte $effect 中调用 getState() 意外追踪仓库快照（R3-P2-08） */
   isNativeMenuBound?(): boolean;
   bindNativeMenuEvents(actionIds?: readonly string[]): Promise<() => void>;
+  /** 清除指定动作在当前仓库作用域的短窗去重记录（W1B-R1-P2-01） */
+  clearActionDedup?(actionId: string): void;
   clearError(): void;
   dispose(): void;
 }
@@ -371,6 +374,7 @@ export const TOOLBAR_SHORT_LABELS: Readonly<Record<string, string>> = {
   [TOOLBAR_ACTION_IDS.PUSH]: 'Push',
   [TOOLBAR_ACTION_IDS.NEW_BRANCH]: 'Branch',
   [TOOLBAR_ACTION_IDS.STASH_SAVE]: 'Stash',
+  [TOOLBAR_ACTION_IDS.UNDO]: '撤销',
 };
 
 export const TOOLBAR_TEST_IDS: Readonly<Record<string, string>> = {
@@ -381,6 +385,7 @@ export const TOOLBAR_TEST_IDS: Readonly<Record<string, string>> = {
   [TOOLBAR_ACTION_IDS.PUSH]: 'toolbar-btn-push',
   [TOOLBAR_ACTION_IDS.NEW_BRANCH]: 'toolbar-btn-branch',
   [TOOLBAR_ACTION_IDS.STASH_SAVE]: 'toolbar-btn-stash',
+  [TOOLBAR_ACTION_IDS.UNDO]: 'toolbar-btn-undo',
 };
 
 export const EVENT_ID_TO_ACTION_ID = new Map<string, string>(

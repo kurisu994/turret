@@ -122,6 +122,14 @@
     canPush = undefined,
     canNewBranch = undefined,
     canCheckoutBranch = undefined,
+    canUndo = undefined,
+    undoDepth = 0,
+    undoSummary = null,
+    undoStateLoading = false,
+    undoStateError = null,
+    undoStateStatus = undefined,
+    undoTooltip = null,
+    isUndoPreviewOpen = false,
     isModalOpen = false,
     needsRecovery = false,
     allowFetchDuringRecovery = false,
@@ -142,6 +150,8 @@
     onNewBranchAction,
     onCheckoutBranchAction,
     onStashSaveAction,
+    onUndoAction,
+    onRetryUndoState,
     onOpenForcePushDialog,
     canForcePushWithLease = undefined,
     forcePushDisabledReason = null,
@@ -331,6 +341,8 @@
         canPush,
         canNewBranch,
         canCheckoutBranch,
+        canUndo,
+        isUndoPreviewOpen,
         isModalOpen,
         needsRecovery,
         allowFetchDuringRecovery,
@@ -354,8 +366,11 @@
       return currentOpId === null || currentOpId === errorOperationId;
     },
     bindStoreImmediately: false,
-    onOpenRepo: () =>
-      executeToolbarOpenRepo({
+    onOpenRepo: () => {
+      if (isUndoPreviewOpen) {
+        return;
+      }
+      return executeToolbarOpenRepo({
         getSnapshot: () => snapshot,
         getRepoGeneration: () => effectiveRepoGeneration,
         isDisposed: () => componentDisposed,
@@ -376,7 +391,8 @@
         onOpenRepo,
         onWindowFocusRepoResult,
         onSnapshotUpdated,
-      }),
+      });
+    },
     onRefreshRepo: () =>
       executeToolbarRefreshRepo({
         getSnapshot: () => snapshot,
@@ -404,6 +420,7 @@
     const newBranchHandler = onNewBranchAction;
     const checkoutBranchHandler = onCheckoutBranchAction;
     const stashSaveHandler = onStashSaveAction;
+    const undoHandler = onUndoAction;
     const readyCallback = onControllerReady;
 
     const unsubscribe = target.subscribe(() => {
@@ -414,6 +431,9 @@
     const unregOpenQuickly =
       isOwnedFallback && openQuicklyHandler !== undefined
         ? target.registerActionHandler(TOOLBAR_ACTION_IDS.OPEN_QUICKLY, async () => {
+            if (isModalOpen) {
+              return;
+            }
             await openQuicklyHandler();
           })
         : null;
@@ -448,6 +468,13 @@
             await stashSaveHandler();
           })
         : null;
+    const unregUndo =
+      isOwnedFallback && undoHandler !== undefined
+        ? target.registerActionHandler(TOOLBAR_ACTION_IDS.UNDO, () => {
+            // W1B-R1-P2-01：同步发起打开撤销预览而不等待挂起预览 IPC，取消后立即可重新触发
+            void undoHandler();
+          })
+        : null;
     const unbindStore = isOwnedFallback
       ? target.bindActionsStore(targetActions)
       : null;
@@ -467,6 +494,7 @@
       unregNewBranch?.();
       unregCheckoutBranch?.();
       unregStashSave?.();
+      unregUndo?.();
     };
   });
 
@@ -534,6 +562,8 @@
       canPush,
       canNewBranch,
       canCheckoutBranch,
+      canUndo,
+      isUndoPreviewOpen,
       isModalOpen,
       needsRecovery,
       allowFetchDuringRecovery,
@@ -639,6 +669,59 @@
             : null,
   );
 
+  const undoButton = $derived.by(() => {
+    if (onUndoAction === undefined) {
+      return null;
+    }
+    const shortcutLabel = platform === 'macos' ? 'Cmd+Z' : 'Ctrl+Z';
+    const inFlight = controllerState.inFlightActionIds.includes(
+      TOOLBAR_ACTION_IDS.UNDO,
+    );
+    const state: 'loading' | 'error' | 'empty' | 'ready' =
+      undoStateLoading || undoStateStatus === 'loading'
+        ? 'loading'
+        : undoStateError !== null || undoStateStatus === 'error'
+          ? 'error'
+          : canUndo === true
+            ? 'ready'
+            : 'empty';
+    const enabled =
+      state === 'ready' &&
+      snapshot !== null &&
+      !isBusy &&
+      !isModalOpen &&
+      !needsRecovery &&
+      !isWorkingCopyWriteBlocked &&
+      !inFlight;
+    const retryableError =
+      state === 'error' &&
+      snapshot !== null &&
+      !isBusy &&
+      !isModalOpen &&
+      !needsRecovery &&
+      onRetryUndoState !== undefined;
+    const fallbackTitle =
+      state === 'loading'
+        ? `撤销 (${shortcutLabel}) — 正在查询撤销栈状态…`
+        : state === 'error'
+          ? `撤销状态查询失败（${undoStateError?.code ?? 'Unknown'}）：${undoStateError?.message ?? '无法读取撤销栈状态'} — 点击重新查询`
+          : enabled
+            ? undoSummary
+              ? `撤销：${undoSummary} (${shortcutLabel})`
+              : `撤销 (${shortcutLabel})`
+            : `撤销 (${shortcutLabel}) — 当前没有可撤销的本地操作`;
+    return {
+      state,
+      enabled,
+      retryableError,
+      title: undoTooltip ?? fallbackTitle,
+      depth: undoDepth,
+      summary: undoSummary,
+      inFlight,
+      shortcutLabel,
+    };
+  });
+
   const openQuicklyShortcutLabel = $derived<string>(
     platform === 'macos' ? 'Cmd+Shift+O' : 'Ctrl+O',
   );
@@ -710,6 +793,8 @@
     {buttonDescriptors}
     {leadingButtonDescriptors}
     {trailingButtonDescriptors}
+    {undoButton}
+    onRetryUndoState={onRetryUndoState}
     {snapshot}
     refs={refs ?? null}
     {upstreamStatus}

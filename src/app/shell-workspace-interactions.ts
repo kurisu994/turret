@@ -6,6 +6,8 @@ import type {
   NativeWindowBridge,
 } from '$lib/ipc';
 import type { FocusStore } from '$stores/focus.svelte';
+import { repoStore } from '$stores/repo.svelte';
+import { undoStore } from '$stores/undo.svelte';
 import { createBookmarkCloneWorkflow } from './bookmark-clone-workflow';
 import type { ShellBranchOperations } from './branch-operations-bundle';
 import { createKeyboardFocusController } from './keyboard-focus-controller';
@@ -128,6 +130,7 @@ export function createShellWorkspaceInteractions(
     switchToWorkingCopyView: viewNav.switchToWorkingCopyView,
     handleIncomingSnapshot: repoPipeline.handleIncomingSnapshot,
     getActiveRepoLabel: () => derived.activeRepoLabel,
+    isModalOpen: () => ui.isModalOpen(),
   });
 
   const keyboardFocus = createKeyboardFocusController({
@@ -168,6 +171,21 @@ export function createShellWorkspaceInteractions(
     openNewTagDialog: () => {
       if (derived.canNewTagNow) {
         ui.openTagDialog({ mode: 'create' });
+      }
+    },
+    getCanUndoNow: () => derived.canUndoNow,
+    openUndoPreview: () => {
+      // W1B-R1-P2-01 / W1B-R1-P1-03：打开预览与等待响应解耦，并同步传入当前已知快照版本基线
+      if (derived.canUndoNow) {
+        const activeSnap =
+          repoStore.snapshot !== null &&
+          repoStore.snapshot.repoId === repoStore.activeRepoId
+            ? repoStore.snapshot
+            : null;
+        void undoStore.openUndoPreview({
+          baselineStateVersion: activeSnap?.stateVersion ?? null,
+          baselineIndexVersion: activeSnap?.indexVersion ?? null,
+        });
       }
     },
     handleToggleAmendAction: repoPipeline.handleToggleAmendAction,
@@ -242,6 +260,20 @@ export function createShellWorkspaceInteractions(
       openNewTagDialog: () => {
         if (derived.canNewTagNow) {
           ui.openTagDialog({ mode: 'create' });
+        }
+      },
+      canUndoNow: () => derived.canUndoNow,
+      openUndoPreview: () => {
+        if (derived.canUndoNow) {
+          const activeSnap =
+            repoStore.snapshot !== null &&
+            repoStore.snapshot.repoId === repoStore.activeRepoId
+              ? repoStore.snapshot
+              : null;
+          void undoStore.openUndoPreview({
+            baselineStateVersion: activeSnap?.stateVersion ?? null,
+            baselineIndexVersion: activeSnap?.indexVersion ?? null,
+          });
         }
       },
       openCloneDialogFromAction: bookmarkClone.openCloneDialogFromAction,

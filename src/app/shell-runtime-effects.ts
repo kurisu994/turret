@@ -11,6 +11,7 @@ import { draftStore } from '$stores/draft.svelte';
 import { layoutStore } from '$stores/layout.svelte';
 import { repoStore } from '$stores/repo.svelte';
 import { settingsStore } from '$stores/settings.svelte';
+import { undoStore } from '$stores/undo.svelte';
 import {
   computeAiSyncFingerprint,
   type AppAiConfigController,
@@ -131,6 +132,8 @@ export function createNativeMenuSynchronizer(
       canCheckoutBranchNow: derived.canCheckoutBranchNow,
       canNewTagNow: derived.canNewTagNow,
       canManageRemotesNow: derived.canManageRemotesNow,
+      canUndoNow: derived.canUndoNow,
+      isUndoPreviewOpen: derived.undoPreviewOpen,
       isModalOpen: derived.isModalOpen,
       needsRecovery: derived.activeRepoNeedsRecovery,
       isSyncWriteBlocked: derived.isSyncWriteBlocked,
@@ -204,6 +207,16 @@ export function runRepoSwitchCleanupEffect(
     }
     if (repoChanged) {
       repoOperationState.syncRepoStoreBusyForActiveRepo();
+    }
+    if (
+      (prevRepoId === undefined || repoChanged || generationChanged) &&
+      (undoStore.activeRepoId !== activeId ||
+        undoStore.activeSelectionGeneration !== activeGen)
+    ) {
+      undoStore.setActiveRepo(activeId, {
+        selectionGeneration: activeGen,
+        refresh: activeId !== null,
+      });
     }
     ui.lastObservedBusyRepoId = activeId;
     ui.lastObservedSelectionGeneration = activeGen;
@@ -346,7 +359,10 @@ export function mountShellRuntimeServices(deps: {
   const ipcSubscriptions = attachShellIpcSubscriptions({
     isMounted: () => mounted,
     handleWindowClosedLabel: interactions.bookmarkClone.handleWindowClosedLabel,
-    handleRepoClosedId: interactions.bookmarkClone.handleRepoClosedId,
+    handleRepoClosedId: (closedRepoId) => {
+      interactions.bookmarkClone.handleRepoClosedId(closedRepoId);
+      undoStore.removeRepo(closedRepoId);
+    },
     syncStoresAfterSnapshotApplied: repoPipeline.syncStoresAfterSnapshotApplied,
     handleBroadcastSnapshot: repoPipeline.handleBroadcastSnapshot,
     events: {
@@ -378,6 +394,7 @@ export function mountShellRuntimeServices(deps: {
     nativeLayout.clearNativeBoundsCommitTimer();
     nativeLayout.verticalDragController.dispose();
     cleanupBrowserEnv();
+    undoStore.closeUndoPreview({ force: true });
     unregisterShellFallbackActions();
     actionRegistration.dispose();
   };

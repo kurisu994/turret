@@ -30,6 +30,23 @@ const TOOLBAR_WRITE_BLOCKED_ACTION_IDS: ReadonlySet<string> = new Set([
   TOOLBAR_ACTION_IDS.NEW_BRANCH,
   TOOLBAR_ACTION_IDS.CHECKOUT_BRANCH,
   TOOLBAR_ACTION_IDS.STASH_SAVE,
+  TOOLBAR_ACTION_IDS.UNDO,
+]);
+
+/** 模态对话框（含撤销预览）打开期间严禁触发的创建新模态框或切换视图上下文动作集合（W1B-R1-P0-01） */
+const TOOLBAR_MODAL_BLOCKED_CONTEXT_ACTION_IDS: ReadonlySet<string> = new Set([
+  TOOLBAR_ACTION_IDS.OPEN_QUICKLY,
+  'file.clone_repo',
+  'app.settings',
+  'window.bookmarks',
+  'view.working_copy',
+  'view.history',
+  'view.stashes',
+]);
+
+/** 撤销预览打开期间额外禁止切换仓库的动作集合（W1B-R1-P0-01） */
+const TOOLBAR_UNDO_PREVIEW_BLOCKED_ACTION_IDS: ReadonlySet<string> = new Set([
+  TOOLBAR_ACTION_IDS.OPEN_REPO,
 ]);
 
 /** 受恢复锁与工作副本危险确认模态阻断的远端同步动作集合（R3-P1-05） */
@@ -49,6 +66,8 @@ export function isToolbarActionAllowedByHost(
     canPush?: boolean;
     canNewBranch?: boolean;
     canCheckoutBranch?: boolean;
+    canUndo?: boolean;
+    isUndoPreviewOpen?: boolean;
     isModalOpen?: boolean;
     needsRecovery?: boolean;
     allowFetchDuringRecovery?: boolean;
@@ -60,6 +79,18 @@ export function isToolbarActionAllowedByHost(
   // 恢复期间始终保留手动 Refresh 能力
   if (actionId === TOOLBAR_ACTION_IDS.REFRESH) {
     return true;
+  }
+  // 模态打开期间禁止触发会创建下层模态框或切换视图的动作；撤销预览打开期间同时禁止 file.open_repo 切仓，防止焦点劫持（W1B-R1-P0-01）
+  const modalActive =
+    params.isModalOpen === true || params.isUndoPreviewOpen === true;
+  if (modalActive && TOOLBAR_MODAL_BLOCKED_CONTEXT_ACTION_IDS.has(actionId)) {
+    return false;
+  }
+  if (
+    params.isUndoPreviewOpen === true &&
+    TOOLBAR_UNDO_PREVIEW_BLOCKED_ACTION_IDS.has(actionId)
+  ) {
+    return false;
   }
   const writeBlocked =
     params.isWorkingCopyWriteBlocked === true ||
@@ -131,6 +162,9 @@ export function isToolbarActionAllowedByHost(
   }
   if (actionId === TOOLBAR_ACTION_IDS.CHECKOUT_BRANCH) {
     return params.canCheckoutBranch !== false;
+  }
+  if (actionId === TOOLBAR_ACTION_IDS.UNDO) {
+    return params.canUndo === true;
   }
   return true;
 }

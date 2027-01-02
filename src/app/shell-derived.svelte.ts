@@ -2,6 +2,7 @@
 import {
   getIpcTransportAdapter,
   isTauriRuntime,
+  type CommandError,
   type FileStatusEntry,
   type PullStrategy,
   type RefTreeSnapshot,
@@ -23,6 +24,8 @@ import {
 } from '$stores/layout.svelte';
 import { repoStore } from '$stores/repo.svelte';
 import { settingsStore } from '$stores/settings.svelte';
+import { undoStore, type UndoStateLoadStatus } from '$stores/undo.svelte';
+import type { UndoEntrySummary } from '$lib/ipc_m2';
 import type { DiffSelectionTarget } from '../components/diff-viewer/diffViewerModel';
 import type { ActivityControllerState } from '../components/toolbar/Activity.types';
 import type { ToolbarActivitySummary } from '../components/toolbar/Toolbar.types';
@@ -515,6 +518,80 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     repoStore.snapshot !== null && !isWorkingCopyWriteBlocked,
   );
 
+  /** 当前活跃仓库是否存在可供撤销的栈顶记录（按 repoId 严格隔离） */
+  const activeRepoUndoState = $derived(
+    repoStore.activeRepoId !== null
+      ? undoStore.getRepoState(repoStore.activeRepoId)
+      : null,
+  );
+
+  const undoDepth = $derived<number>(activeRepoUndoState?.depth ?? 0);
+
+  const undoTopEntry = $derived<UndoEntrySummary | null>(
+    activeRepoUndoState?.topEntry ?? null,
+  );
+
+  const undoStateLoading = $derived<boolean>(
+    activeRepoUndoState?.loading === true,
+  );
+
+  const undoStateError = $derived<CommandError | null>(
+    activeRepoUndoState?.stateError ?? null,
+  );
+
+  const undoStateStatus = $derived<UndoStateLoadStatus>(
+    activeRepoUndoState?.stateStatus ?? 'idle',
+  );
+
+  const undoPreviewOpen = $derived<boolean>(undoStore.previewOpen);
+
+  const canUndoNow = $derived<boolean>(
+    repoStore.hasRepo &&
+      repoStore.activeRepoId !== null &&
+      activeRepoUndoState !== null &&
+      !undoStateLoading &&
+      undoStateError === null &&
+      activeRepoUndoState.canUndo &&
+      !isWorkingCopyWriteBlocked &&
+      !isModalOpen &&
+      !activeRepoUndoState.executing,
+  );
+
+  const undoButtonTooltip = $derived.by<string>(() => {
+    const shortcut = keyboardPlatform === 'macos' ? 'Cmd+Z' : 'Ctrl+Z';
+    if (!repoStore.hasRepo) {
+      return `撤销 (${shortcut}) — 请先打开本地仓库`;
+    }
+    if (activeRepoNeedsRecovery) {
+      return `撤销 (${shortcut}) — 仓库处于写后待恢复状态，请先刷新恢复`;
+    }
+    if (isAnyOperationBusy || activeRepoUndoState?.executing === true) {
+      return `撤销 (${shortcut}) — 当前有其他操作正在执行，请稍候`;
+    }
+    if (isModalOpen) {
+      return `撤销 (${shortcut}) — 请先关闭当前对话框`;
+    }
+    // W1B-R1-P2-06：明确区分加载中、查询失败、空栈三种状态，失败态绝不误报“当前没有可撤销的本地操作”
+    if (undoStateLoading) {
+      return `撤销 (${shortcut}) — 正在查询撤销栈状态…`;
+    }
+    if (undoStateError !== null) {
+      return `撤销状态查询失败（${undoStateError.code}）：${undoStateError.message} — 点击重新查询`;
+    }
+    if (!activeRepoUndoState?.canUndo) {
+      const skipped = activeRepoUndoState?.lastSkippedReason;
+      if (skipped && skipped.trim().length > 0) {
+        return `撤销 (${shortcut}) — 暂无可撤销操作（最近跳过：${skipped}）`;
+      }
+      return `撤销 (${shortcut}) — 当前没有可撤销的本地操作`;
+    }
+    const summary = activeRepoUndoState.topEntry?.summary;
+    if (summary && summary.trim().length > 0) {
+      return `撤销：${summary}（可撤销 ${activeRepoUndoState.depth} 步，${shortcut}）`;
+    }
+    return `撤销本地操作（可撤销 ${activeRepoUndoState.depth} 步，${shortcut}）`;
+  });
+
   const activeLocalBranchNames = $derived.by<readonly string[]>(() =>
     deriveActiveLocalBranchNames(activeRepoRefs, repoStore.snapshot),
   );
@@ -810,6 +887,30 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     },
     get canManageRemotesNow() {
       return canManageRemotesNow;
+    },
+    get canUndoNow() {
+      return canUndoNow;
+    },
+    get undoDepth() {
+      return undoDepth;
+    },
+    get undoTopEntry() {
+      return undoTopEntry;
+    },
+    get undoStateLoading() {
+      return undoStateLoading;
+    },
+    get undoStateError() {
+      return undoStateError;
+    },
+    get undoStateStatus() {
+      return undoStateStatus;
+    },
+    get undoPreviewOpen() {
+      return undoPreviewOpen;
+    },
+    get undoButtonTooltip() {
+      return undoButtonTooltip;
     },
     get activeLocalBranchNames() {
       return activeLocalBranchNames;

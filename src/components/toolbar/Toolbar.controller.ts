@@ -721,6 +721,12 @@ export function createToolbarController(
     isNativeMenuBound: () => nativeMenuManager.isBound(),
     bindNativeMenuEvents: (actionIds?: readonly string[]) =>
       nativeMenuManager.bind(actionIds),
+    clearActionDedup(actionId: string): void {
+      executionGuard.clearRecentExecution(
+        actionId,
+        resolveActionScopeKey(actionId),
+      );
+    },
     clearError,
     dispose,
   };
