@@ -1,9 +1,11 @@
 <script lang="ts">
-  // 侧边栏嵌入的 local/remote/tags 引用树槽：透传权威 HEAD 角色、分离头与右键方向上下文
-  import type { HeadKind } from '$lib/ipc';
+  // 侧边栏嵌入的 local/remote/tags 引用树槽：透传权威 HEAD 角色、分离头、Remotes(12D.3) 与 Tags(12E.2) 上下文
+  import type { HeadKind, RemoteEntry, TagEntry } from '$lib/ipc';
   import type { RefEntry, RefTreeSnapshot } from '$lib/ipc_m11';
   import type { SidebarSectionId } from '$stores/focus.svelte';
   import Branches from './Branches.svelte';
+  import Remotes from './Remotes.svelte';
+  import Tags from './Tags.svelte';
   import type {
     BranchContextActionEvent,
     BranchSelectionEvent,
@@ -37,6 +39,27 @@
     onMergeIntoCurrent,
     onRebaseCurrentOnto,
     onCreateBranchAtHead,
+    remoteEntries = null,
+    remotesLoading = false,
+    remotesError = null,
+    tagEntries = null,
+    tagsLoading = false,
+    tagsError = null,
+    verifyTagSignatures = false,
+    onAddRemote = undefined,
+    onEditRemote = undefined,
+    onRenameRemote = undefined,
+    onDeleteRemote = undefined,
+    onPruneRemote = undefined,
+    onRefreshRemotes = undefined,
+    onCreateTag = undefined,
+    onCheckoutTag = undefined,
+    onDeleteTagLocal = undefined,
+    onPushTagSingle = undefined,
+    onPushTagsAll = undefined,
+    onDeleteTagRemote = undefined,
+    onToggleVerifyTagSignatures = undefined,
+    onRefreshTags = undefined,
   }: {
     sectionId: SidebarSectionId;
     refTree: RefTreeSnapshot | null | undefined;
@@ -65,7 +88,35 @@
     onMergeIntoCurrent: ((entry: RefEntry) => void) | undefined;
     onRebaseCurrentOnto: ((entry: RefEntry) => void) | undefined;
     onCreateBranchAtHead: ((headOid: string) => void) | undefined;
+    remoteEntries?: readonly RemoteEntry[] | null;
+    remotesLoading?: boolean;
+    remotesError?: string | null;
+    tagEntries?: readonly TagEntry[] | null;
+    tagsLoading?: boolean;
+    tagsError?: string | null;
+    verifyTagSignatures?: boolean;
+    onAddRemote?: () => void;
+    onEditRemote?: (remote: RemoteEntry) => void;
+    onRenameRemote?: (remote: RemoteEntry) => void;
+    onDeleteRemote?: (remote: RemoteEntry) => void;
+    onPruneRemote?: (remote: RemoteEntry) => void;
+    onRefreshRemotes?: () => void;
+    onCreateTag?: () => void;
+    onCheckoutTag?: (tag: TagEntry) => void;
+    onDeleteTagLocal?: (tag: TagEntry) => void;
+    onPushTagSingle?: (tag: TagEntry) => void;
+    onPushTagsAll?: () => void;
+    onDeleteTagRemote?: (tag: TagEntry) => void;
+    onToggleVerifyTagSignatures?: (nextVerify: boolean) => void;
+    onRefreshTags?: () => void;
   } = $props();
+
+  const hasConfiguredRemotes = $derived<boolean>(
+    remoteEntries !== null
+      ? remoteEntries.length > 0
+      : (refTree?.remoteBranches.length ?? 0) > 0 ||
+          fallbackRemoteBranchEntries.length > 0,
+  );
 </script>
 
 {#if sectionId === 'branches'}
@@ -105,63 +156,71 @@
   </div>
 {:else if sectionId === 'remotes'}
   <div class="sidebar-ref-tree-slot" data-testid="sidebar-remotes-ref-tree">
-    {#key refTree?.repoId ?? '__no_repo__'}
-      <Branches
-        snapshot={refTree ?? null}
-        branches={refTree !== null && refTree !== undefined ? undefined : fallbackRemoteBranchEntries}
-        mode="remote"
-        {headKind}
-        {headOid}
-        {headBranch}
-        {selectedRef}
-        showSectionHeader={false}
-        showStatusMeta={false}
-        {isBusy}
-        disabled={branchesDisabled}
-        emptyText="No remotes configured"
-        treeTestIdPrefix="remotes-tree"
-        {onToggleCollapse}
-        onBrowseRef={onBrowseRef}
-        onCheckoutRef={onCheckoutRef}
-        onContextAction={onBranchContextAction}
-        {onCreateTrackingBranch}
-        {onNewBranchFrom}
-        {onRenameBranch}
-        {onDeleteBranch}
-        {onMergeIntoCurrent}
-        {onRebaseCurrentOnto}
-      />
-    {/key}
+    <Remotes
+      refTree={refTree ?? null}
+      {fallbackRemoteBranchEntries}
+      {remoteEntries}
+      {remotesLoading}
+      {remotesError}
+      {headKind}
+      {headOid}
+      {headBranch}
+      {selectedRef}
+      {isBusy}
+      disabled={branchesDisabled}
+      {onToggleCollapse}
+      {onBrowseRef}
+      {onCheckoutRef}
+      {onBranchContextAction}
+      {onCreateTrackingBranch}
+      {onNewBranchFrom}
+      {onRenameBranch}
+      {onDeleteBranch}
+      {onMergeIntoCurrent}
+      {onRebaseCurrentOnto}
+      {onAddRemote}
+      {onEditRemote}
+      {onRenameRemote}
+      {onDeleteRemote}
+      {onPruneRemote}
+      {onRefreshRemotes}
+    />
   </div>
 {:else if sectionId === 'tags'}
   <div class="sidebar-ref-tree-slot" data-testid="sidebar-tags-ref-tree">
-    {#key refTree?.repoId ?? '__no_repo__'}
-      <Branches
-        snapshot={refTree ?? null}
-        branches={refTree !== null && refTree !== undefined ? undefined : fallbackTagEntries}
-        mode="tags"
-        {headKind}
-        {headOid}
-        {headBranch}
-        {selectedRef}
-        showSectionHeader={false}
-        showStatusMeta={false}
-        {isBusy}
-        disabled={branchesDisabled}
-        emptyText="No tags"
-        treeTestIdPrefix="tags-tree"
-        {onToggleCollapse}
-        onBrowseRef={onBrowseRef}
-        onCheckoutRef={onCheckoutRef}
-        onContextAction={onBranchContextAction}
-        {onCreateTrackingBranch}
-        {onNewBranchFrom}
-        {onRenameBranch}
-        {onDeleteBranch}
-        {onMergeIntoCurrent}
-        {onRebaseCurrentOnto}
-      />
-    {/key}
+    <Tags
+      refTree={refTree ?? null}
+      {fallbackTagEntries}
+      {tagEntries}
+      {tagsLoading}
+      {tagsError}
+      verifySignatures={verifyTagSignatures}
+      hasRemotes={hasConfiguredRemotes}
+      {headKind}
+      {headOid}
+      {headBranch}
+      {selectedRef}
+      {isBusy}
+      disabled={branchesDisabled}
+      {onToggleCollapse}
+      {onBrowseRef}
+      {onCheckoutRef}
+      {onBranchContextAction}
+      {onCreateTrackingBranch}
+      {onNewBranchFrom}
+      {onRenameBranch}
+      {onDeleteBranch}
+      {onMergeIntoCurrent}
+      {onRebaseCurrentOnto}
+      {onCreateTag}
+      {onCheckoutTag}
+      {onDeleteTagLocal}
+      {onPushTagSingle}
+      {onPushTagsAll}
+      {onDeleteTagRemote}
+      onToggleVerifySignatures={onToggleVerifyTagSignatures}
+      {onRefreshTags}
+    />
   </div>
 {/if}
 

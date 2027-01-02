@@ -102,6 +102,27 @@
     onMergeIntoCurrent = undefined,
     onRebaseCurrentOnto = undefined,
     onCreateBranchAtHead = undefined,
+    remoteEntries = null,
+    remotesLoading = false,
+    remotesError = null,
+    tagEntries = null,
+    tagsLoading = false,
+    tagsError = null,
+    verifyTagSignatures = false,
+    onAddRemote = undefined,
+    onEditRemote = undefined,
+    onRenameRemote = undefined,
+    onDeleteRemote = undefined,
+    onPruneRemote = undefined,
+    onRefreshRemotes = undefined,
+    onCreateTag = undefined,
+    onCheckoutTag = undefined,
+    onDeleteTagLocal = undefined,
+    onPushTagSingle = undefined,
+    onPushTagsAll = undefined,
+    onDeleteTagRemote = undefined,
+    onToggleVerifyTagSignatures = undefined,
+    onRefreshTags = undefined,
   }: SidebarProps = $props();
 
   // 仅在非受控模式下保存用户本地点击选择，绝不覆盖外部受控 selectedId
@@ -172,6 +193,8 @@
   const sectionEntries = $derived(
     buildSidebarSectionEntries(visibleNodes, {
       refTree: refTree ?? null,
+      remoteEntries,
+      tagEntries,
       isDetachedHead: detachedHeadInfo !== null,
       hasLocalHead:
         detachedHeadInfo === null &&
@@ -194,7 +217,11 @@
         onRenameBranch !== undefined ||
         onDeleteBranch !== undefined ||
         onMergeIntoCurrent !== undefined ||
-        onRebaseCurrentOnto !== undefined,
+        onRebaseCurrentOnto !== undefined ||
+        remoteEntries !== null ||
+        tagEntries !== null ||
+        onAddRemote !== undefined ||
+        onCreateTag !== undefined,
     }),
   );
 
@@ -492,6 +519,27 @@
                   {onMergeIntoCurrent}
                   {onRebaseCurrentOnto}
                   {onCreateBranchAtHead}
+                  {remoteEntries}
+                  {remotesLoading}
+                  {remotesError}
+                  {tagEntries}
+                  {tagsLoading}
+                  {tagsError}
+                  {verifyTagSignatures}
+                  {onAddRemote}
+                  {onEditRemote}
+                  {onRenameRemote}
+                  {onDeleteRemote}
+                  {onPruneRemote}
+                  {onRefreshRemotes}
+                  {onCreateTag}
+                  {onCheckoutTag}
+                  {onDeleteTagLocal}
+                  {onPushTagSingle}
+                  {onPushTagsAll}
+                  {onDeleteTagRemote}
+                  {onToggleVerifyTagSignatures}
+                  {onRefreshTags}
                 />
               {:else}
                 {#if entry.sectionId === 'branches' && detachedHeadInfo !== null}

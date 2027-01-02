@@ -1,4 +1,5 @@
 // 侧边栏分区树、降级引用条目与键盘导航交互纯逻辑
+import type { RemoteEntry, TagEntry } from '$lib/ipc';
 import type { RefEntry, RefTreeSnapshot } from '$lib/ipc_m11';
 import {
   SIDEBAR_SECTION_ORDER,
@@ -44,11 +45,15 @@ export function buildSidebarSectionEntries(
   visibleNodes: readonly SidebarVisibleNode[],
   options?: {
     refTree?: RefTreeSnapshot | null;
+    remoteEntries?: readonly RemoteEntry[] | null;
+    tagEntries?: readonly TagEntry[] | null;
     isDetachedHead?: boolean;
     hasLocalHead?: boolean;
   },
 ): SidebarSectionEntry[] {
   const refTree = options?.refTree ?? null;
+  const remoteEntries = options?.remoteEntries ?? null;
+  const tagEntries = options?.tagEntries ?? null;
   const isDetachedHead = options?.isDetachedHead === true;
   return SIDEBAR_SECTION_ORDER.map((sectionId) => {
     const header = visibleNodes.find(
@@ -59,7 +64,11 @@ export function buildSidebarSectionEntries(
     );
 
     let displayCount = header?.badgeCount ?? 0;
-    if (refTree !== null) {
+    if (sectionId === 'remotes' && remoteEntries !== null) {
+      displayCount = remoteEntries.length;
+    } else if (sectionId === 'tags' && tagEntries !== null) {
+      displayCount = tagEntries.length;
+    } else if (refTree !== null) {
       if (sectionId === 'branches') {
         displayCount = refTree.localBranches.length;
       } else if (sectionId === 'remotes') {

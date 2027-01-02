@@ -1,5 +1,5 @@
 // 侧边栏组件 Props 与分区展示模型类型（纯类型模块，不依赖组件）
-import type { HeadKind } from '$lib/ipc';
+import type { HeadKind, RemoteEntry, TagEntry } from '$lib/ipc';
 import type { RefEntry, RefTreeSnapshot } from '$lib/ipc_m11';
 import type {
   DeliveredWavesOption,
@@ -108,4 +108,29 @@ export interface SidebarProps {
   onRebaseCurrentOnto?: (entry: RefEntry) => void;
   /** 分离头状态条/右键菜单回调：基于当前分离头提交创建新本地分支 */
   onCreateBranchAtHead?: (headOid: string) => void;
+  /** Wave 4B Remotes 权威远端列表（来自 repoListRemotes，12D.3） */
+  remoteEntries?: readonly RemoteEntry[] | null;
+  remotesLoading?: boolean;
+  remotesError?: string | null;
+  /** Wave 4B Tags 权威标签列表（来自 repoListTags，12E.2） */
+  tagEntries?: readonly TagEntry[] | null;
+  tagsLoading?: boolean;
+  tagsError?: string | null;
+  verifyTagSignatures?: boolean;
+  /** Remotes 写操作与管理入口回调（12D.3） */
+  onAddRemote?: () => void;
+  onEditRemote?: (remote: RemoteEntry) => void;
+  onRenameRemote?: (remote: RemoteEntry) => void;
+  onDeleteRemote?: (remote: RemoteEntry) => void;
+  onPruneRemote?: (remote: RemoteEntry) => void;
+  onRefreshRemotes?: () => void;
+  /** Tags 写操作与管理入口回调（12E.2） */
+  onCreateTag?: () => void;
+  onCheckoutTag?: (tag: TagEntry) => void;
+  onDeleteTagLocal?: (tag: TagEntry) => void;
+  onPushTagSingle?: (tag: TagEntry) => void;
+  onPushTagsAll?: () => void;
+  onDeleteTagRemote?: (tag: TagEntry) => void;
+  onToggleVerifyTagSignatures?: (nextVerify: boolean) => void;
+  onRefreshTags?: () => void;
 }
