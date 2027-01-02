@@ -135,13 +135,15 @@ impl RepoHandle {
     pub(super) async fn sync_disk_state_before_write(
         &self,
         operation_id: &str,
+        extra_git_env_overrides: &[(OsString, OsString)],
         cancel: Option<&CancellationToken>,
         post_scan_hook: Option<PostScanHook>,
     ) -> Result<(), AppError> {
         let mut simple_guard = SimpleEpochGuard::enter(&self.state, &self.coordinator);
         let (cur_state, cur_index) = self.current_versions();
         let expected_identity = self.frozen_identity();
-        let extra_envs = self.git_env_overrides();
+        let mut extra_envs = self.git_env_overrides();
+        extra_envs.extend(extra_git_env_overrides.iter().cloned());
 
         let mut scan = scan_repo_snapshot_with_expected_identity_and_envs(
             &self.repo_id,

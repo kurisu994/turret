@@ -176,7 +176,7 @@ fn validate_smoke_on_event_payload(
 
 /// 在显式注入的 `AppState` 上执行非 GUI 双向 IPC 冒烟分发（所有命令与书签均走同一状态实例与异步入口）
 ///
-/// 通过堆装箱避免 63 命令大型状态机在调试构建测试线程上触发栈溢出。
+/// 通过堆装箱避免 66 命令大型状态机在调试构建测试线程上触发栈溢出。
 pub async fn dispatch_ipc_smoke_in_state(
     state: &AppState,
     command: &str,
@@ -788,6 +788,48 @@ async fn dispatch_ipc_smoke_in_state_inner(
         | "repo_prepare_tag_delete_remote"
         | "repo_tag_delete_remote" => {
             Box::pin(dispatch_ipc_smoke_wave4a_in_state(state, command, payload)).await
+        }
+        "repo_get_undo_state" | "repo_preview_undo" | "repo_execute_undo" => {
+            Box::pin(dispatch_ipc_smoke_m2_wave1a_in_state(state, command, payload)).await
+        }
+        unknown => Err(AppError::not_implemented(unknown, "unregistered")),
+    }
+}
+
+/// Milestone 2 Wave 1A（仓库级本地撤销栈）3 个命令的独立冒烟分发子路由
+async fn dispatch_ipc_smoke_m2_wave1a_in_state(
+    state: &AppState,
+    command: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, ipc::AppError> {
+    use crate::ipc::AppError;
+    match command {
+        "repo_get_undo_state" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::UndoStateRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_get_undo_state_in_state(state, args.request)).await?)
+        }
+        "repo_preview_undo" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::UndoPreviewRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_preview_undo_in_state(state, args.request)).await?)
+        }
+        "repo_execute_undo" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                request: ipc::ExecuteUndoRequest,
+            }
+            let args: Args = parse_args(payload)?;
+            to_json(Box::pin(commands::repo_execute_undo_in_state(state, args.request)).await?)
         }
         unknown => Err(AppError::not_implemented(unknown, "unregistered")),
     }

@@ -1234,7 +1234,7 @@ async fn execute_stash_apply_or_pop_internal(
         .await;
 
         match drop_res {
-            Ok(AtomicStashDropOutcome::Dropped) => Ok(StashApplyPopOutcome {
+            Ok(AtomicStashDropOutcome::Dropped { .. }) => Ok(StashApplyPopOutcome {
                 target_stash_oid: expected_oid_lower,
                 conflict_state: PostWriteConflictState::Clean,
                 stash_preserved: false,
@@ -1794,7 +1794,7 @@ pub(super) async fn stash_drop_with_before_lock_hook(
 }
 
 #[cfg(test)]
-pub(super) async fn stash_drop_with_hooks(
+pub(crate) async fn stash_drop_with_hooks(
     handle: &RepoHandle,
     session_token: &RepoSessionToken,
     request: StashDropRequest,
@@ -1899,7 +1899,39 @@ async fn stash_drop_internal(
                 .await?;
 
                 match drop_outcome {
-                    AtomicStashDropOutcome::Dropped => Ok(expected_oid_lower),
+                    AtomicStashDropOutcome::Dropped {
+                        pre_entries,
+                        dropped_index,
+                        is_files_backend,
+                        pre_logs_bytes,
+                    } => {
+                        // R2-01 / R2-02：使用实际成功定位轮次的写前完整 Stash 列表与原始 reflog 字节，
+                        // 并严格校验写后列表是否恰好等于写前列表移除目标条目（含 OID 与消息）
+                        let pre_captured: Vec<crate::undo_stack::types::CapturedStashEntry> =
+                            pre_entries
+                                .into_iter()
+                                .map(|e| crate::undo_stack::types::CapturedStashEntry {
+                                    oid: e.stash_oid,
+                                    message: e.message,
+                                })
+                                .collect();
+                        let finalize_res =
+                            crate::undo_stack::finalize_drop_stash_undo_record_verified(
+                                handle_ref,
+                                &ctx,
+                                &expected_oid_lower,
+                                pre_captured,
+                                dropped_index,
+                                is_files_backend,
+                                pre_logs_bytes,
+                            )
+                            .await;
+                        let undo_outcome = crate::undo_stack::capture::flatten_finalize_outcome(
+                            "删除 Stash",
+                            finalize_res,
+                        );
+                        Ok((expected_oid_lower, undo_outcome))
+                    }
                     AtomicStashDropOutcome::NotFound => Err(AppError::stale_state(
                         format!(
                             "删除前检测到预期条目（OID {expected_oid_lower}）已不在 Stash 列表中，已中止删除且未触碰其他条目"
@@ -1955,7 +1987,7 @@ async fn stash_drop_internal(
                     }
                 }
             },
-            move |dropped_oid, snapshot, rescan_err| async move {
+            move |(dropped_oid, undo_outcome), snapshot, rescan_err| async move {
                 let known_outcome = serde_json::json!({
                     "targetStashOid": dropped_oid,
                     "stashDropped": true,
@@ -1964,6 +1996,12 @@ async fn stash_drop_internal(
                     "dropError": serde_json::Value::Null,
                 });
                 if let Some(err) = rescan_err {
+                    // R2-13：删除 Stash 已生效但写后重扫失败，必须先使旧撤销栈失效以防陈旧栈顶误撤销
+                    crate::undo_stack::capture::commit_captured_undo_outcome(
+                        handle_ref,
+                        Err("删除 Stash 已生效但写后重扫失败，已跳过撤销记录并清理过期撤销栈顶"
+                            .to_string()),
+                    );
                     ensure_wave3a_session_before_delivery(
                         handle_ref,
                         session_token,
@@ -1985,7 +2023,7 @@ async fn stash_drop_internal(
                         None,
                     ));
                 }
-                ensure_wave3a_session_before_delivery(
+                if let Err(session_err) = ensure_wave3a_session_before_delivery(
                     handle_ref,
                     session_token,
                     &op_id_for_post,
@@ -1995,7 +2033,17 @@ async fn stash_drop_internal(
                     known_outcome,
                     None,
                     None,
-                )?;
+                ) {
+                    crate::undo_stack::capture::commit_captured_undo_outcome(
+                        handle_ref,
+                        Err("删除 Stash 已生效但仓库会话已关闭，已清理过期撤销栈顶".to_string()),
+                    );
+                    return Err(session_err);
+                }
+                crate::undo_stack::capture::commit_captured_undo_outcome(
+                    handle_ref,
+                    undo_outcome,
+                );
                 let resp = StashMutationResponse {
                     operation_id: op_id_for_post,
                     snapshot: snapshot.clone(),

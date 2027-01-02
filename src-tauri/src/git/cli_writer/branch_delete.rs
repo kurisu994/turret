@@ -216,6 +216,16 @@ pub(super) async fn branch_delete_internal(
                     }
                 }
 
+                // d04 撤销支持：删除分支前捕获目标 OID 及可选 `--local` upstream 配置
+                let undo_pre = crate::undo_stack::capture_delete_branch_pre_state(
+                    &ctx,
+                    &branch_name,
+                    &full_ref,
+                    &target_oid,
+                    ctx.cancel.as_ref(),
+                )
+                .await?;
+
                 if let Some(hook) = before_exec_hook {
                     tokio::task::spawn_blocking(hook).await.map_err(|err| {
                         AppError::internal_error(format!(
@@ -380,11 +390,43 @@ pub(super) async fn branch_delete_internal(
                         .run_command(cleanup_cmd, None, Some(AUX_GIT_TIMEOUT))
                         .await;
                 }
-                Ok::<(), AppError>(())
+                let finalize_res = crate::undo_stack::finalize_delete_branch_undo_record(
+                    handle, &ctx, undo_pre,
+                )
+                .await;
+                let undo_outcome =
+                    crate::undo_stack::capture::flatten_finalize_outcome("删除分支", finalize_res);
+                Ok::<Result<Option<crate::undo_stack::types::UndoRecord>, String>, AppError>(
+                    undo_outcome,
+                )
             },
-            move |(), snapshot, rescan_err| async move {
-                assemble_branch_response_in_write_lock(handle, op_id_for_post, snapshot, rescan_err)
-                    .await
+            move |undo_outcome, snapshot, rescan_err| async move {
+                match assemble_branch_response_in_write_lock(
+                    handle,
+                    op_id_for_post,
+                    snapshot,
+                    rescan_err,
+                )
+                .await
+                {
+                    Ok((resp, snap)) => {
+                        // P2-04：统一在写锁内 post_publish 阶段提交撤销记录，保证状态发布与入栈顺序一致
+                        crate::undo_stack::capture::commit_captured_undo_outcome(
+                            handle,
+                            undo_outcome,
+                        );
+                        Ok((resp, snap))
+                    }
+                    Err(err) => {
+                        // R2-13：删除分支写入已生效但写后刷新失败，必须使旧撤销栈失效以防陈旧栈顶误撤销
+                        crate::undo_stack::capture::commit_captured_undo_outcome(
+                            handle,
+                            Err("删除分支已生效但写后刷新失败，已跳过撤销记录并清理过期撤销栈顶"
+                                .to_string()),
+                        );
+                        Err(err)
+                    }
+                }
             },
         )
         .await?;

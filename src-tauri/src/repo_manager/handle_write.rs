@@ -129,6 +129,34 @@ impl RepoHandle {
         self.execute_write_internal(request, cancel, write_op, None, None)
             .await
     }
+
+    /// 在本仓库独立串行写队列中执行写操作，并在写后强制重扫发布新快照后、释放写锁前执行 `post_publish` 回调（P2-04）
+    pub async fn execute_write_with_post_publish<T, R, F, Fut, P, PFut>(
+        &self,
+        request: WriteOpRequest,
+        cancel: Option<&CancellationToken>,
+        write_op: F,
+        post_publish: P,
+    ) -> Result<WriteOpOutcome<R>, AppError>
+    where
+        F: FnOnce(WriteContext) -> Fut,
+        Fut: Future<Output = Result<T, AppError>>,
+        P: FnOnce(T, RepoSnapshot, Option<AppError>) -> PFut,
+        PFut: Future<Output = Result<(R, RepoSnapshot), AppError>>,
+    {
+        self.execute_write_core(
+            request,
+            None,
+            cancel,
+            false,
+            true,
+            write_op,
+            post_publish,
+            None,
+            None,
+        )
+        .await
+    }
 }
 impl RepoHandle {
     /// 在本仓库独立串行写队列中执行会话绑定写操作，并在写后强制重扫后、释放写锁前执行 `post_publish` 异步收尾回调（R1-P1-08 / R1-P1-10 / R1-P1-11）：

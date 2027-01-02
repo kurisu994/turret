@@ -50,13 +50,13 @@ pub use super::discard_guard::probe_discard_expected_target_sync;
 /// 测试专用竞态/中途取消/后置重扫与局部错误注入钩子集合
 #[cfg(test)]
 #[derive(Default)]
-pub(super) struct DiscardTestHooks {
+pub(crate) struct DiscardTestHooks {
     /// 第 1 个已跟踪项启动恢复紧邻之前触发（P0-N02）
     pub(super) before_restore_spawn: Option<Box<dyn FnOnce() + Send + 'static>>,
-    /// 每个已跟踪项启动恢复紧邻之前触发（0-based，P1-05）
-    pub(super) before_restore_item: Option<Box<dyn FnMut(usize) + Send + 'static>>,
-    /// 隔离整文件恢复耗时准备（检出、复制、元数据/ACL 写回与刷盘）完成后、最终正文/取消复核紧邻前触发（P0-R7-04 / P1-R7-08）
-    pub(super) after_restore_temp_prepared: Option<Arc<dyn Fn(usize) + Send + Sync + 'static>>,
+    /// 每个已跟踪项启动恢复紧邻之前触发（0-based，P1-05 / P0-09）
+    pub(crate) before_restore_item: Option<Box<dyn FnMut(usize) + Send + 'static>>,
+    /// 隔离整文件恢复耗时准备（检出、复制、元数据/ACL 写回与刷盘）完成后、最终正文/取消复核紧邻前触发（P0-R7-04 / P1-R7-08 / R3-04）
+    pub(crate) after_restore_temp_prepared: Option<Arc<dyn Fn(usize) + Send + Sync + 'static>>,
     /// 每个未跟踪项移入废纸篓前（外层复核前）触发（0-based）
     pub(super) before_trash_item: Option<Box<dyn FnMut(usize) + Send + 'static>>,
     /// 每个未跟踪项在阻塞任务内完成最终祖先/内容复核后、dir-fd 相对移动紧邻前触发（0-based，P0-05 / P1-09）
@@ -122,6 +122,7 @@ struct DiscardExecutionSummary {
     error_message: Option<String>,
     refresh_failed: bool,
     refresh_error: Option<String>,
+    undo_outcome: Option<Result<Option<crate::undo_stack::types::UndoRecord>, String>>,
 }
 
 /// 在队列内完成分类、ITA 识别、非目录祖先拦截、必填确认锚点 + 已发布快照/有效代次按需准备基线双重校验及大小写别名保护，
@@ -535,7 +536,7 @@ impl<W: Write> Write for DiscardFaultInjectingWriter<'_, W> {
     }
 }
 
-/// 流式复制整文件恢复正文至同目录临时文件，每 64 KiB 检查取消与会话关闭态（P0-R7-03 / P1-R7-08）
+/// 流式复制整文件恢复正文至同目录临时文件并同步计算已发布字节数与 SHA-256，每 64 KiB 检查取消与会话关闭态（P0-R7-03 / P1-R7-08 / P0-09）
 fn copy_discard_payload_cancellable<W: Write>(
     src: &mut fs::File,
     dst: &mut W,
@@ -543,8 +544,10 @@ fn copy_discard_payload_cancellable<W: Write>(
     session_closed: &std::sync::atomic::AtomicBool,
     op_id: &str,
     disp: &str,
-) -> Result<(), AppError> {
+) -> Result<(u64, String), AppError> {
     let mut buf = vec![0u8; 64 * 1024];
+    let mut hasher = Sha256::new();
+    let mut total_bytes = 0u64;
     loop {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(AppError::cancelled(
@@ -563,13 +566,15 @@ fn copy_discard_payload_cancellable<W: Write>(
             ));
         }
         match src.read(&mut buf) {
-            Ok(0) => return Ok(()),
+            Ok(0) => return Ok((total_bytes, hasher.finalize_hex())),
             Ok(n) => {
                 dst.write_all(&buf[..n]).map_err(|err| {
                     AppError::io_error(format!(
                         "写入整文件恢复临时文件失败（可能磁盘空间或配额不足；原文件 '{disp}' 已完整保留）: {err}"
                     ))
                 })?;
+                hasher.update(&buf[..n]);
+                total_bytes = total_bytes.saturating_add(n as u64);
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => {
@@ -643,7 +648,7 @@ async fn restore_tracked_regular_file_isolated(
     inject_spawn_failure: bool,
     inject_publish_io_error: Option<HunkDiscardPublishIoInjector>,
     after_temp_prepared_hook: Option<Arc<dyn Fn(usize) + Send + Sync + 'static>>,
-) -> Result<(), AppError> {
+) -> Result<crate::undo_stack::types::CapturedWorktreeEntryFingerprint, AppError> {
     let orig_identity = item.bound_leaf.identity.ok_or_else(|| {
         AppError::stale_state(
             format!("已跟踪文件 '{}' 缺少绑定节点身份，已中止安全恢复", item.display_label),
@@ -811,7 +816,8 @@ async fn restore_tracked_regular_file_isolated(
     let leaf_name = item.ancestors.leaf_name().to_os_string();
     let index_is_executable = item.mode == 0o100755;
 
-    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+    let published_fp = tokio::task::spawn_blocking(
+        move || -> Result<crate::undo_stack::types::CapturedWorktreeEntryFingerprint, AppError> {
         let out_meta = fs::symlink_metadata(&checked_out_path).map_err(|err| {
             AppError::io_error(format!(
                 "读取隔离检出恢复文件 '{disp_owned}' 元数据失败（原文件已完整保留）: {err}"
@@ -969,7 +975,7 @@ async fn restore_tracked_regular_file_isolated(
                 "打开隔离检出文件 '{disp_owned}' 失败（原文件已完整保留）: {err}"
             ))
         })?;
-        match inject_publish_io_error {
+        let (published_len, published_sha) = match inject_publish_io_error {
             Some(injector) => {
                 let mut fault_writer = DiscardFaultInjectingWriter {
                     inner: tmp_guard.tmp_file.as_mut().expect("tmp_file armed"),
@@ -983,22 +989,25 @@ async fn restore_tracked_regular_file_isolated(
                     &session_closed_owned,
                     &op_id_owned,
                     &disp_owned,
-                )?;
+                )?
             }
-            None => {
-                copy_discard_payload_cancellable(
-                    &mut src,
-                    tmp_guard.tmp_file.as_mut().expect("tmp_file armed"),
-                    cancel_owned.as_ref(),
-                    &session_closed_owned,
-                    &op_id_owned,
-                    &disp_owned,
-                )?;
-            }
-        }
+            None => copy_discard_payload_cancellable(
+                &mut src,
+                tmp_guard.tmp_file.as_mut().expect("tmp_file armed"),
+                cancel_owned.as_ref(),
+                &session_closed_owned,
+                &op_id_owned,
+                &disp_owned,
+            )?,
+        };
         drop(src);
 
         let dst_file = tmp_guard.tmp_file.as_mut().expect("tmp_file armed");
+        let published_xattrs_digest = reader::compute_xattrs_digest_from_list(&orig_xattrs);
+        let published_acl_sha256 = orig_acl
+            .as_deref()
+            .map(crate::undo_stack::fs_safe::sha256_bytes_hex);
+        let fallback_published_mode = platform::permissions_mode_fingerprint(&target_perms);
         if !orig_xattrs.is_empty() {
             platform::apply_and_verify_file_xattrs(dst_file, &orig_xattrs).map_err(|err| {
                 AppError::io_error(format!(
@@ -1022,6 +1031,10 @@ async fn restore_tracked_regular_file_isolated(
                 "刷盘恢复临时文件失败（原文件 '{disp_owned}' 已完整保留）: {err}"
             ))
         })?;
+        let published_permissions_mode = dst_file
+            .metadata()
+            .map(|m| platform::permissions_mode_fingerprint(&m.permissions()))
+            .unwrap_or(fallback_published_mode);
 
         // 可控测试屏障：位于隔离检出、大文件复制、元数据/ACL 写回与刷盘完成后、最终复核紧邻之前（P0-R7-04 / P1-R7-08）
         if let Some(ref hook) = after_temp_prepared_hook {
@@ -1199,12 +1212,381 @@ async fn restore_tracked_regular_file_isolated(
             })?;
 
         drop(iso_dir);
-        Ok(())
+        Ok(
+            crate::undo_stack::types::CapturedWorktreeEntryFingerprint::RegularFile {
+                byte_len: published_len,
+                content_sha256: published_sha,
+                permissions_mode: published_permissions_mode,
+                xattrs_digest: published_xattrs_digest,
+                acl_sha256: published_acl_sha256,
+            },
+        )
     })
     .await
     .map_err(|err| AppError::internal_error(format!("等待整文件安全恢复任务失败: {err}")))??;
 
-    Ok(())
+    Ok(published_fp)
+}
+
+/// 隔离检出并以无覆盖原子新建方式恢复“写前已删除的已跟踪常规文件”（R3-04）：
+/// 1. 在 `0700` 隔离目录中通过 `git checkout-index --prefix` 生成完整恢复正文；
+/// 2. 逐级安全验证并按需创建缺失的父目录（绝不跨过符号链接或重解析点），在目标父目录独占新建临时文件、
+///    流式写入正文并确定性计算 `(byte_len, content_sha256)`、应用权限与清理继承 ACL 并 `sync_all()`；
+/// 3. 紧邻发布前复核取消态与会话关闭态，经 `publish_new_child_from_verified_temp_no_replace_nofollow`
+///    执行无覆盖原子新建发布——若准备期间用户/编辑器重新保存了同名文件，立即返回 `StaleState` 保护新保存；
+/// 4. 发布成功后直接返回发布前确定计算好的精确指纹，彻底消除事后重读磁盘当作正常写后状态的窗口（R3-04）。
+#[allow(clippy::too_many_arguments)]
+async fn restore_missing_tracked_regular_file_isolated(
+    runner: &ProcessRunner,
+    ctx: &WriteContext,
+    session_closed_flag: &Arc<std::sync::atomic::AtomicBool>,
+    extra_envs: &[(OsString, OsString)],
+    item: &PlannedTrackedDiscard,
+    tr_idx: usize,
+    inject_temp_file_failure: bool,
+    inject_spawn_failure: bool,
+    inject_publish_io_error: Option<HunkDiscardPublishIoInjector>,
+    after_temp_prepared_hook: Option<Arc<dyn Fn(usize) + Send + Sync + 'static>>,
+) -> Result<crate::undo_stack::types::CapturedWorktreeEntryFingerprint, AppError> {
+    let raw_bytes_for_stdin = item.raw_bytes.clone();
+    let disp_for_iso = item.display_label.clone();
+    let iso_dir_res = if inject_temp_file_failure {
+        Err(AppError::io_error(format!(
+            "为恢复缺失目标 '{disp_for_iso}' 创建隔离检出清单临时文件失败（测试注入底层 I/O 故障）"
+        )))
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let dir = ExclusiveTempDir::new("turret-discard-iso-missing")
+                .map_err(|err| AppError::io_error(format!("创建缺失文件安全恢复隔离目录失败: {err}")))?;
+            fs::create_dir_all(dir.path().join("out"))
+                .map_err(|err| AppError::io_error(format!("创建隔离检出子目录失败: {err}")))?;
+            let empty_hooks = dir.path().join("empty-hooks");
+            fs::create_dir_all(&empty_hooks)
+                .map_err(|err| AppError::io_error(format!("创建隔离空 Hook 目录失败: {err}")))?;
+            let _ = platform::set_private_dir_permissions(&empty_hooks);
+            let stdin_path = dir.path().join("checkout.nul");
+            let mut f = platform::create_private_file_new(&stdin_path)
+                .map_err(|err| AppError::io_error(format!("创建隔离检出路径清单失败: {err}")))?;
+            f.write_all(&raw_bytes_for_stdin)
+                .and_then(|()| f.write_all(&[0]))
+                .map_err(|err| AppError::io_error(format!("写入隔离检出路径清单失败: {err}")))?;
+            Ok::<_, AppError>(dir)
+        })
+        .await
+        .map_err(|err| AppError::internal_error(format!("准备缺失文件隔离检出目录任务失败: {err}")))?
+    };
+    let iso_dir = iso_dir_res?;
+
+    let out_dir = iso_dir.path().join("out");
+    let empty_hooks_dir = iso_dir.path().join("empty-hooks");
+    let stdin_path = iso_dir.path().join("checkout.nul");
+    let stdin_file = tokio::task::spawn_blocking(move || fs::File::open(&stdin_path))
+        .await
+        .map_err(|err| AppError::internal_error(format!("打开隔离检出清单任务失败: {err}")))?
+        .map_err(|err| AppError::io_error(format!("打开隔离检出清单失败: {err}")))?;
+
+    let mut hooks_kv = OsString::from("core.hooksPath=");
+    hooks_kv.push(path_for_git_env(&empty_hooks_dir));
+    let mut prefix_flag = OsString::from("--prefix=");
+    prefix_flag.push(path_for_git_env(&out_dir));
+    prefix_flag.push("/");
+
+    let args = vec![
+        OsString::from("--no-optional-locks"),
+        OsString::from("--literal-pathspecs"),
+        OsString::from("-c"),
+        OsString::from("core.splitIndex=false"),
+        OsString::from("-c"),
+        OsString::from("core.fsmonitor=false"),
+        OsString::from("-c"),
+        hooks_kv,
+        OsString::from("-c"),
+        OsString::from("color.ui=false"),
+        OsString::from("checkout-index"),
+        prefix_flag,
+        OsString::from("-z"),
+        OsString::from("--stdin"),
+    ];
+    let arg_refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    let d0_isolated = runner.is_d0_isolated();
+    let mut cmd = runner.build_git_std_command(
+        None,
+        &arg_refs,
+        Some(&ctx.worktree_root),
+        AuthMode::BackgroundNonInteractive,
+        PathResolutionMode::BuiltinFastPaths,
+    );
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
+    cmd.env("GIT_DIR", path_for_git_env(&ctx.git_dir));
+    cmd.env("GIT_WORK_TREE", path_for_git_env(&ctx.worktree_root));
+    cmd.env("GIT_INDEX_FILE", path_for_git_env(&ctx.git_dir.join("index")));
+    if ctx.common_dir != ctx.git_dir {
+        cmd.env("GIT_COMMON_DIR", path_for_git_env(&ctx.common_dir));
+    } else {
+        cmd.env_remove("GIT_COMMON_DIR");
+    }
+    if d0_isolated {
+        apply_d0_isolation_auth_env_lockdown(&mut cmd);
+    }
+    platform::strip_unconfigured_inherited_git_env(&mut cmd);
+
+    let output = if inject_spawn_failure {
+        return Err(AppError::io_error(format!(
+            "启动隔离 git checkout-index 恢复缺失文件 '{}' 失败（测试注入进程启动故障）",
+            item.display_label
+        )));
+    } else {
+        run_command_with_stdin_file(
+            &ctx.env_state,
+            cmd,
+            stdin_file,
+            ctx.cancel.as_ref(),
+            Some(WRITE_GIT_TIMEOUT),
+        )
+        .await?
+    };
+    if output.cancelled {
+        return Err(AppError::cancelled(
+            Some(ctx.operation_id.clone()),
+            "缺失跟踪文件安全恢复已取消",
+            None,
+            None,
+        ));
+    }
+    if !output.success {
+        return Err(classify_git_write_error(
+            &output,
+            &ctx.git_dir,
+            &ctx.operation_id,
+            "git checkout-index",
+        ));
+    }
+
+    let wt_owned = ctx.worktree_root.clone();
+    let raw_owned = item.raw_bytes.clone();
+    let disp_owned = item.display_label.clone();
+    let op_id_owned = ctx.operation_id.clone();
+    let cancel_owned = ctx.cancel.clone();
+    let session_closed_owned = Arc::clone(session_closed_flag);
+    let checked_out_path = out_dir.join(&item.rel_path);
+
+    let published_fp = tokio::task::spawn_blocking(
+        move || -> Result<crate::undo_stack::types::CapturedWorktreeEntryFingerprint, AppError> {
+            let out_meta = fs::symlink_metadata(&checked_out_path).map_err(|err| {
+                AppError::io_error(format!(
+                    "读取隔离检出缺失恢复文件 '{disp_owned}' 元数据失败: {err}"
+                ))
+            })?;
+            if out_meta.file_type().is_symlink() || !out_meta.file_type().is_file() {
+                return Err(AppError::invalid_input(format!(
+                    "隔离检出缺失目标 '{disp_owned}' 不是常规文件，已中止恢复"
+                )));
+            }
+            let target_perms = out_meta.permissions();
+
+            let (pinned_parent, leaf_name, full_path) =
+                crate::undo_stack::fs_safe::ensure_safe_parent_pinned_for_write(
+                    &wt_owned,
+                    &raw_owned,
+                    &disp_owned,
+                )?;
+            if fs::symlink_metadata(&full_path).is_ok() {
+                return Err(AppError::stale_state(
+                    format!(
+                        "目标文件 '{disp_owned}' 在准备恢复期间已被外部重新创建，为保护新保存内容已中止恢复"
+                    ),
+                    Some(op_id_owned),
+                    None,
+                    None,
+                ));
+            }
+
+            struct MissingRestoreTempGuard<'a> {
+                pinned_parent: &'a platform::PinnedDirectoryHandle,
+                tmp_name: String,
+                tmp_identity: FileIdentity,
+                tmp_file: Option<fs::File>,
+                armed: bool,
+            }
+            impl Drop for MissingRestoreTempGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.armed {
+                        return;
+                    }
+                    let _ = if let Some(file) = self.tmp_file.take() {
+                        self.pinned_parent.dispose_open_child_file_handle(
+                            &self.tmp_name,
+                            self.tmp_identity,
+                            file,
+                        )
+                    } else {
+                        self.pinned_parent
+                            .unlink_child_if_identity_matches(&self.tmp_name, self.tmp_identity)
+                    };
+                }
+            }
+
+            let mut created_tmp = None;
+            for _ in 0..8 {
+                let cand = format!(
+                    ".turret-discard-missing-{}.tmp",
+                    uuid::Uuid::new_v4().simple()
+                );
+                match pinned_parent.create_child_file_exclusive_nofollow(&cand) {
+                    Ok((info, file)) => {
+                        created_tmp = Some((cand, info.identity, file));
+                        break;
+                    }
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        return Err(AppError::io_error(format!(
+                            "创建缺失文件恢复临时文件失败（'{disp_owned}'）: {err}"
+                        )));
+                    }
+                }
+            }
+            let Some((tmp_name, tmp_identity, tmp_file)) = created_tmp else {
+                return Err(AppError::io_error(format!(
+                    "无法分配独占缺失文件恢复临时文件（'{disp_owned}'）"
+                )));
+            };
+            let mut tmp_guard = MissingRestoreTempGuard {
+                pinned_parent: &pinned_parent,
+                tmp_name: tmp_name.clone(),
+                tmp_identity,
+                tmp_file: Some(tmp_file),
+                armed: true,
+            };
+
+            let mut src = fs::File::open(&checked_out_path).map_err(|err| {
+                AppError::io_error(format!("打开隔离检出恢复文件 '{disp_owned}' 失败: {err}"))
+            })?;
+            let (published_len, published_sha) = match inject_publish_io_error {
+                Some(injector) => {
+                    let mut fault_writer = DiscardFaultInjectingWriter {
+                        inner: tmp_guard.tmp_file.as_mut().expect("tmp_file armed"),
+                        remaining_quota: injector.fail_after_bytes,
+                        make_error: Some(injector.make_error),
+                    };
+                    copy_discard_payload_cancellable(
+                        &mut src,
+                        &mut fault_writer,
+                        cancel_owned.as_ref(),
+                        &session_closed_owned,
+                        &op_id_owned,
+                        &disp_owned,
+                    )?
+                }
+                None => copy_discard_payload_cancellable(
+                    &mut src,
+                    tmp_guard.tmp_file.as_mut().expect("tmp_file armed"),
+                    cancel_owned.as_ref(),
+                    &session_closed_owned,
+                    &op_id_owned,
+                    &disp_owned,
+                )?,
+            };
+            drop(src);
+
+            let dst_file = tmp_guard.tmp_file.as_mut().expect("tmp_file armed");
+            let fallback_mode = platform::permissions_mode_fingerprint(&target_perms);
+            dst_file.set_permissions(target_perms).map_err(|err| {
+                AppError::io_error(format!("设置恢复文件 '{disp_owned}' 权限失败: {err}"))
+            })?;
+            platform::apply_and_verify_file_acl(dst_file, None).map_err(|err| {
+                AppError::io_error(format!("同步恢复文件 '{disp_owned}' ACL 失败: {err}"))
+            })?;
+            dst_file.sync_all().map_err(|err| {
+                AppError::io_error(format!("刷盘恢复临时文件 '{disp_owned}' 失败: {err}"))
+            })?;
+
+            // 从准备就绪且刷盘完成的同一临时文件句柄确定性读取即将发布的精确指纹（零事后读盘窗口，R3-04）
+            let published_permissions_mode = dst_file
+                .metadata()
+                .map(|m| platform::permissions_mode_fingerprint(&m.permissions()))
+                .unwrap_or(fallback_mode);
+            let published_xattrs = platform::read_file_xattrs(dst_file).map_err(|err| {
+                AppError::io_error(format!("读取即将发布文件 '{disp_owned}' 扩展属性失败: {err}"))
+            })?;
+            let published_xattrs_digest = reader::compute_xattrs_digest_from_list(&published_xattrs);
+            let published_acl = platform::read_file_acl(dst_file).map_err(|err| {
+                AppError::io_error(format!("读取即将发布文件 '{disp_owned}' ACL 失败: {err}"))
+            })?;
+            let published_acl_sha256 = published_acl
+                .as_deref()
+                .map(crate::undo_stack::fs_safe::sha256_bytes_hex);
+
+            if let Some(ref hook) = after_temp_prepared_hook {
+                hook(tr_idx);
+            }
+
+            if cancel_owned
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                return Err(AppError::cancelled(
+                    Some(op_id_owned),
+                    format!("缺失跟踪文件 '{disp_owned}' 在无覆盖发布前已取消"),
+                    None,
+                    None,
+                ));
+            }
+            if session_closed_owned.load(Ordering::Acquire) {
+                return Err(AppError::stale_state(
+                    format!("仓库会话在缺失文件 '{disp_owned}' 发布前已关闭，已中止恢复"),
+                    Some(op_id_owned),
+                    None,
+                    None,
+                ));
+            }
+
+            // 以 OS 原生无覆盖原子新建原语发布：若准备期间用户重新保存了同名文件，直接返回 AlreadyExists -> StaleState，绝不覆盖！
+            tmp_guard.armed = false;
+            let owned_tmp = tmp_guard.tmp_file.take().expect("tmp_file armed");
+            pinned_parent
+                .publish_new_child_from_verified_temp_no_replace_nofollow(
+                    &tmp_name,
+                    tmp_identity,
+                    owned_tmp,
+                    &leaf_name,
+                )
+                .map_err(|err| {
+                    if err.kind() == ErrorKind::AlreadyExists {
+                        AppError::stale_state(
+                            format!(
+                                "目标文件 '{disp_owned}' 在原子发布前已被外部新建保存，已中止覆盖并完整保留用户新文件"
+                            ),
+                            Some(op_id_owned),
+                            None,
+                            None,
+                        )
+                    } else {
+                        AppError::io_error(format!(
+                            "无覆盖原子发布缺失恢复文件 '{disp_owned}' 失败: {err}"
+                        ))
+                    }
+                })?;
+
+            drop(iso_dir);
+            Ok(
+                crate::undo_stack::types::CapturedWorktreeEntryFingerprint::RegularFile {
+                    byte_len: published_len,
+                    content_sha256: published_sha,
+                    permissions_mode: published_permissions_mode,
+                    xattrs_digest: published_xattrs_digest,
+                    acl_sha256: published_acl_sha256,
+                },
+            )
+        },
+    )
+    .await
+    .map_err(|err| AppError::internal_error(format!("等待缺失文件安全恢复任务失败: {err}")))??;
+
+    Ok(published_fp)
 }
 
 /// 组装部分失败、中途取消或结果不确定时的未处理路径列表
@@ -1256,6 +1638,9 @@ fn fail_or_partial_summary(
         error_message: Some(sanitize_diagnostic(&err.message)),
         refresh_failed: false,
         refresh_error: None,
+        undo_outcome: Some(Err(
+            "批量丢弃文件更改未全部完成，已跳过撤销记录并清理过期撤销栈顶".to_string(),
+        )),
     })
 }
 
@@ -1363,7 +1748,7 @@ pub async fn discard_files_for_session_with_trash_target(
 }
 
 #[cfg(test)]
-pub(super) async fn discard_files_with_hooks(
+pub(crate) async fn discard_files_with_hooks(
     handle: &RepoHandle,
     request: DiscardFilesRequest,
     trash_target: TrashTarget,
@@ -1417,6 +1802,7 @@ async fn discard_files_internal(
     );
     let extra_envs = handle.git_env_overrides();
     let handle_for_closure = handle;
+    let handle_for_post = handle;
     let session_closed_flag = session_token.closed_flag();
 
     let outcome = handle
@@ -1518,8 +1904,40 @@ async fn discard_files_internal(
                 }
 
                 let case_sensitive = platform::is_dir_case_sensitive(&ctx.worktree_root);
+                // d04 撤销支持：写前捕获待 Discard 路径的精确内容、权限与存在状态（受内存上限保护）
+                let mut undo_capture_inputs = Vec::with_capacity(ordered_keys.len());
+                for t in &tracked_items {
+                    undo_capture_inputs.push(crate::undo_stack::capture::WorktreeFileCaptureInput {
+                        repo_path: t.canonical_repo_path.clone(),
+                        raw_path_bytes: t.raw_bytes.clone(),
+                        display_path: t.display_label.clone(),
+                        is_tracked: true,
+                    });
+                }
+                for u in &untracked_items {
+                    undo_capture_inputs.push(crate::undo_stack::capture::WorktreeFileCaptureInput {
+                        repo_path: u.canonical_repo_path.clone(),
+                        raw_path_bytes: u.raw_bytes.clone(),
+                        display_path: u.display_label.clone(),
+                        is_tracked: false,
+                    });
+                }
+                let undo_pre = crate::undo_stack::capture_file_discard_pre_state(
+                    handle_for_closure,
+                    &ctx,
+                    undo_capture_inputs,
+                    ctx.cancel.as_ref(),
+                )
+                .await?;
                 let mut completed_results: Vec<DiscardFileResult> =
                     Vec::with_capacity(ordered_keys.len());
+                // P0-09：逐项在实际发布或移入废纸篓瞬间立即登记零窗口预期写后指纹，绝不等待整批结束后统一回扫
+                let mut per_item_post_fps: HashMap<
+                    String,
+                    crate::undo_stack::types::CapturedWorktreeEntryFingerprint,
+                > = HashMap::with_capacity(ordered_keys.len());
+                // R2-08：若任一已完成项未能即时采集到可信写后指纹，绝不静默忽略或事后延迟重读磁盘，改为明确跳过撤销记录
+                let mut post_fp_capture_error: Option<String> = None;
                 // P1-R4-01 / P1-R5-02 / P1-R6-09：记录本批次已跟踪恢复成功创建的祖先目录及其“父目录物理身份 -> 子目录物理身份”，
                 // 同时支持大小写不敏感卷（`Dir`/`dir`）与 APFS Unicode NFC/NFD 等价目录（`café`/`cafe\u0301`）
                 let mut batch_created_ancestors = BatchCreatedAncestors::default();
@@ -1791,7 +2209,7 @@ async fn discard_files_internal(
                                 .map(|(_, inj)| inj),
                             _ => None,
                         };
-                        if let Err(err) = restore_tracked_regular_file_isolated(
+                        let published_fp = match restore_tracked_regular_file_isolated(
                             &runner,
                             &ctx,
                             &session_closed_flag,
@@ -1806,17 +2224,104 @@ async fn discard_files_internal(
                         )
                         .await
                         {
-                            let is_cancel = err.code == crate::ipc::AppErrorCode::Cancelled;
-                            let remaining_after =
-                                build_remaining_after_tracked(tr_idx, &untracked_items);
-                            return fail_or_partial_summary(
-                                completed_results,
-                                &t.canonical_repo_path,
-                                &remaining_after,
-                                err,
-                                is_cancel,
-                            );
+                            Ok(fp) => fp,
+                            Err(err) => {
+                                let is_cancel = err.code == crate::ipc::AppErrorCode::Cancelled;
+                                let remaining_after =
+                                    build_remaining_after_tracked(tr_idx, &untracked_items);
+                                return fail_or_partial_summary(
+                                    completed_results,
+                                    &t.canonical_repo_path,
+                                    &remaining_after,
+                                    err,
+                                    is_cancel,
+                                );
+                            }
+                        };
+                        per_item_post_fps.insert(t.canonical_repo_path.clone(), published_fp);
+                        completed_results.push(DiscardFileResult {
+                            repo_path: t.canonical_repo_path.clone(),
+                            kind: DiscardFileOutcomeKind::RestoredTracked,
+                            trashed_path: None,
+                        });
+                        continue;
+                    }
+
+                    // R3-04：写前已删除的跟踪常规文件同样走隔离检出 + 无覆盖原子新建发布，
+                    // 发布前即确定性算得写后指纹，彻底消除 `git restore --worktree` 完成后事后重读磁盘窗口！
+                    let use_isolated_atomic_missing_regular_restore =
+                        t.bound_leaf.kind == DiscardTargetKind::Missing
+                            && (t.mode == 0o100644 || t.mode == 0o100755);
+
+                    if use_isolated_atomic_missing_regular_restore {
+                        let publish_injector = match hooks
+                            .inject_restore_publish_io_error_at_tracked_item
+                            .as_ref()
+                        {
+                            Some((idx, _)) if *idx == tr_idx => hooks
+                                .inject_restore_publish_io_error_at_tracked_item
+                                .take()
+                                .map(|(_, inj)| inj),
+                            _ => None,
+                        };
+                        let published_fp = match restore_missing_tracked_regular_file_isolated(
+                            &runner,
+                            &ctx,
+                            &session_closed_flag,
+                            &extra_envs,
+                            t,
+                            tr_idx,
+                            hooks.inject_temp_file_failure_at_tracked_item == Some(tr_idx),
+                            hooks.inject_spawn_failure_at_tracked_item == Some(tr_idx),
+                            publish_injector,
+                            hooks.after_restore_temp_prepared.clone(),
+                        )
+                        .await
+                        {
+                            Ok(fp) => fp,
+                            Err(err) => {
+                                let is_cancel = err.code == crate::ipc::AppErrorCode::Cancelled;
+                                let remaining_after =
+                                    build_remaining_after_tracked(tr_idx, &untracked_items);
+                                return fail_or_partial_summary(
+                                    completed_results,
+                                    &t.canonical_repo_path,
+                                    &remaining_after,
+                                    err,
+                                    is_cancel,
+                                );
+                            }
+                        };
+                        // 记录本次隔离恢复新建的各级祖先目录物理身份（P1-R4-01）
+                        for rel_dir in pending_created_rels {
+                            let full_dir = ctx.worktree_root.join(&rel_dir);
+                            let parent_full = full_dir.parent().unwrap_or(&ctx.worktree_root);
+                            if let Ok(meta) = fs::symlink_metadata(&full_dir) {
+                                let is_reparse =
+                                    platform::is_symlink_or_reparse_point(&full_dir).unwrap_or(true);
+                                if !meta.file_type().is_symlink()
+                                    && !is_reparse
+                                    && meta.file_type().is_dir()
+                                {
+                                    if let Ok(canon) = fs::canonicalize(&full_dir) {
+                                        if canon.starts_with(&ctx.worktree_root) {
+                                            if let (Ok(parent_id), Ok(dir_id)) = (
+                                                platform::symlink_file_identity(parent_full),
+                                                platform::symlink_file_identity(&full_dir),
+                                            ) {
+                                                batch_created_ancestors.record(
+                                                    &rel_dir,
+                                                    parent_id,
+                                                    dir_id,
+                                                    case_sensitive,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
+                        per_item_post_fps.insert(t.canonical_repo_path.clone(), published_fp);
                         completed_results.push(DiscardFileResult {
                             repo_path: t.canonical_repo_path.clone(),
                             kind: DiscardFileOutcomeKind::RestoredTracked,
@@ -2020,6 +2525,15 @@ async fn discard_files_internal(
                             }
                         }
                     }
+
+                    // R3-04：凡走通用 `git restore --worktree` 分支的目标，严禁在 Git 结束后事后重读磁盘当作正常写后指纹！
+                    // 无法确定发布结果归属时跳过本次撤销记录并给出明确原因，绝不将发布后用户新保存误记为写后基线。
+                    post_fp_capture_error.get_or_insert_with(|| {
+                        format!(
+                            "路径「{}」通过通用 git restore --worktree 恢复，无法在不事后重读磁盘的前提下证明写后内容归属，为防止撤销时覆盖外部新保存已跳过本次撤销记录",
+                            t.display_label
+                        )
+                    });
 
                     completed_results.push(DiscardFileResult {
                         repo_path: t.canonical_repo_path.clone(),
@@ -2319,6 +2833,11 @@ async fn discard_files_internal(
                         BlockingTrashStepResult::Disposition(
                             TrashMoveDisposition::ConfirmedRecycled(move_outcome),
                         ) => {
+                            // P0-09：确认已移入废纸篓的路径以 Missing 作为预期写后指纹，后续外部同名新建必然触发二改告警
+                            per_item_post_fps.insert(
+                                canonical_repo_path.clone(),
+                                crate::undo_stack::types::CapturedWorktreeEntryFingerprint::Missing,
+                            );
                             completed_results.push(DiscardFileResult {
                                 repo_path: canonical_repo_path,
                                 kind: DiscardFileOutcomeKind::TrashedUntracked,
@@ -2374,6 +2893,10 @@ async fn discard_files_internal(
                                 error_message: Some(sanitize_diagnostic(&err.message)),
                                 refresh_failed: false,
                                 refresh_error: None,
+                                undo_outcome: Some(Err(
+                                    "批量丢弃未跟踪路径未全部完成，已跳过撤销记录并清理过期撤销栈顶"
+                                        .to_string(),
+                                )),
                             });
                         }
                         BlockingTrashStepResult::Disposition(
@@ -2409,6 +2932,10 @@ async fn discard_files_internal(
                                 error_message: Some(sanitize_diagnostic(&msg)),
                                 refresh_failed: false,
                                 refresh_error: None,
+                                undo_outcome: Some(Err(
+                                    "批量丢弃存在不确定回收终态，已跳过撤销记录并清理过期撤销栈顶"
+                                        .to_string(),
+                                )),
                             });
                         }
                     }
@@ -2428,6 +2955,22 @@ async fn discard_files_internal(
                     }
                 }
 
+                let undo_outcome = Some(if let Some(fp_err) = post_fp_capture_error {
+                    Err(fp_err)
+                } else {
+                    crate::undo_stack::capture::flatten_finalize_outcome(
+                        "丢弃文件更改",
+                        crate::undo_stack::finalize_file_discard_undo_record(
+                            handle_for_closure,
+                            &ctx,
+                            undo_pre,
+                            &ordered_results,
+                            &per_item_post_fps,
+                        )
+                        .await,
+                    )
+                });
+
                 if let Some(hook) = hooks.after_discard_before_rescan.take() {
                     tokio::task::spawn_blocking(hook).await.map_err(|err| {
                         AppError::internal_error(format!(
@@ -2444,13 +2987,27 @@ async fn discard_files_internal(
                     error_message: None,
                     refresh_failed: false,
                     refresh_error: None,
+                    undo_outcome,
                 })
             },
-            // P1-05：操作完成后若写后重扫失败，保留已完成结果与回收位置并明确透出 refreshFailed / refreshError（同时 handle 已置 needs_recovery）
+            // P1-05 / P2-04：操作完成后在写锁内同步交付撤销栈与快照；若写后重扫失败，保留已完成结果并清理过期撤销栈顶
             |mut value, snapshot, rescan_err| async move {
+                let has_rescan_err = rescan_err.is_some();
                 if let Some(err) = rescan_err {
                     value.refresh_failed = true;
                     value.refresh_error = Some(sanitize_diagnostic(&err.message));
+                }
+                if let Some(undo_outcome) = value.undo_outcome.take() {
+                    let effective_outcome = if has_rescan_err {
+                        Err("丢弃文件更改后写后重扫失败，已跳过撤销记录并清理过期撤销栈顶"
+                            .to_string())
+                    } else {
+                        undo_outcome
+                    };
+                    crate::undo_stack::capture::commit_captured_undo_outcome(
+                        handle_for_post,
+                        effective_outcome,
+                    );
                 }
                 Ok((value, snapshot))
             },

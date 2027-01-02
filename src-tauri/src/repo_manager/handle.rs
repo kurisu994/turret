@@ -68,6 +68,8 @@ pub struct RepoHandle {
     broadcast_lock: StdMutex<u64>,
     snapshot_tx: watch::Sender<RepoSnapshot>,
     version_listeners: Arc<VersionListenerHub>,
+    /// 当前仓库句柄所属管理器的进程内存撤销栈（按规范化 `canonical_git_dir` 分仓隔离）
+    undo_stack: Arc<crate::undo_stack::UndoStackStore>,
     /// 仅测试用：`mark_session_closed` 已持 `session` 锁、即将调用 `token.mark_closed()` 争抢 `launch_gate` 之前触发（W3A-R3-P1-11）
     #[cfg(test)]
     before_close_launch_gate_hook: TestOnceHookSlot,
@@ -92,16 +94,22 @@ impl Drop for RepoHandle {
             .sync_watermarks(state_ver, index_ver, epoch, read_seq, Some(&fp));
     }
 }
+/// 构造 `RepoHandle` 时共享的运行时环境与协作组件依赖集合
+pub(super) struct RepoHandleRuntimeDeps {
+    pub(super) env_state: EnvFixState,
+    pub(super) git_env_overrides: Arc<StdMutex<Vec<(OsString, OsString)>>>,
+    pub(super) isolated_trash_policy: Arc<StdMutex<IsolatedTrashPolicy>>,
+    pub(super) version_listeners: Arc<VersionListenerHub>,
+    pub(super) undo_stack: Arc<crate::undo_stack::UndoStackStore>,
+}
+
 impl RepoHandle {
     /// 基于持久协调条目复用仍存活的同身份句柄，或按单调递增水位构造新句柄（绝不将版本号回退到 1）
     pub(super) fn create_or_reuse_with_coordinator(
         canonical: CanonicalRepoPaths,
         mut scan: RepoScanResult,
-        env_state: EnvFixState,
-        git_env_overrides: Arc<StdMutex<Vec<(OsString, OsString)>>>,
-        isolated_trash_policy: Arc<StdMutex<IsolatedTrashPolicy>>,
         coordinator: Arc<RepoCoordinatorEntry>,
-        version_listeners: Arc<VersionListenerHub>,
+        deps: RepoHandleRuntimeDeps,
     ) -> (Arc<Self>, bool) {
         let repo_id = derive_repo_id(&canonical.git_dir);
         let mut wm = lock_mutex(&coordinator.watermarks);
@@ -181,15 +189,16 @@ impl RepoHandle {
             git_dir_identity: canonical.git_dir_identity,
             common_dir_identity: canonical.common_dir_identity,
             is_linked_worktree: canonical.is_linked_worktree,
-            env_state,
-            git_env_overrides,
-            isolated_trash_policy,
+            env_state: deps.env_state,
+            git_env_overrides: deps.git_env_overrides,
+            isolated_trash_policy: deps.isolated_trash_policy,
             coordinator: Arc::clone(&coordinator),
             session: StdMutex::new(session_token),
             state: StdMutex::new(runtime_state),
             broadcast_lock: StdMutex::new(init_state_version),
             snapshot_tx,
-            version_listeners,
+            version_listeners: deps.version_listeners,
+            undo_stack: deps.undo_stack,
             #[cfg(test)]
             before_close_launch_gate_hook: TestOnceHookSlot::new(),
             #[cfg(test)]
@@ -203,6 +212,20 @@ impl RepoHandle {
     /// 返回仓库稳定唯一标识 `repo_id`
     pub fn repo_id(&self) -> &str {
         &self.repo_id
+    }
+
+    /// 获取当前句柄绑定的进程内存撤销栈引用
+    pub fn undo_stack(&self) -> &Arc<crate::undo_stack::UndoStackStore> {
+        &self.undo_stack
+    }
+
+    /// 返回当前句柄冻结的仓库物理目录节点身份（worktree / git_dir / common_dir，用于同路径换仓隔离）
+    pub fn physical_identity(&self) -> RepoPhysicalIdentity {
+        RepoPhysicalIdentity {
+            worktree_identity: self.worktree_identity,
+            git_dir_identity: self.git_dir_identity,
+            common_dir_identity: self.common_dir_identity,
+        }
     }
 }
 impl RepoHandle {

@@ -141,8 +141,13 @@ impl RepoHandle {
         };
 
         if external_index_changed || external_head_changed {
-            self.sync_disk_state_before_write(&request.operation_id, cancel, post_sync_scan_hook)
-                .await?;
+            self.sync_disk_state_before_write(
+                &request.operation_id,
+                &request.extra_git_env_overrides,
+                cancel,
+                post_sync_scan_hook,
+            )
+            .await?;
         }
 
         // 盘面预同步完成后再次优先核对会话归属与取消态，杜绝取消与 StaleState 竞争矛盾
@@ -303,6 +308,8 @@ impl RepoHandle {
                     None,
                 ))
             } else {
+                // 注意：request.extra_git_env_overrides 专用于写前盘面同步与写后公共重扫（例如本地撤销禁用外部过滤器），
+                // 不注入 WriteContext::git_env_overrides，以免屏蔽写锁内对真实仓库过滤器配置的只读探测（R2-15 / R3-11）。
                 let ctx = WriteContext {
                     repo_id: self.repo_id.clone(),
                     operation_id: request.operation_id.clone(),
@@ -328,7 +335,8 @@ impl RepoHandle {
         {
             Ok(()) => {
                 let expected_identity = self.frozen_identity();
-                let extra_envs = self.git_env_overrides();
+                let mut extra_envs = self.git_env_overrides();
+                extra_envs.extend(request.extra_git_env_overrides.iter().cloned());
                 match scan_repo_snapshot_with_expected_identity_and_envs(
                     &self.repo_id,
                     &self.canonical_worktree_root,
@@ -415,6 +423,31 @@ impl RepoHandle {
                         })
                     }
                     Err(mut err) => {
+                        // R3-09：凡明确标明 writeSucceeded=true 的错误返回（如 post-checkout Hook 失败），
+                        // 写锁内兜底确保该仓旧撤销栈失效，绝不保留早于本次已生效写入的陈旧栈顶
+                        let write_succeeded = err
+                            .details
+                            .as_ref()
+                            .and_then(|d| d.get("writeSucceeded"))
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        if write_succeeded
+                            && self
+                                .undo_stack()
+                                .get_repo_state(
+                                    &self.repo_id,
+                                    &self.canonical_git_dir,
+                                    self.physical_identity(),
+                                )
+                                .can_undo
+                        {
+                            self.undo_stack().record_skipped_reason(
+                                &self.canonical_git_dir,
+                                self.physical_identity(),
+                                "写操作已生效但后置步骤（如 Hook）返回失败，已清理过期撤销栈顶"
+                                    .to_string(),
+                            );
+                        }
                         if err.operation_id.is_none() {
                             err.operation_id = Some(request.operation_id);
                         }
@@ -552,13 +585,39 @@ impl RepoHandle {
                         fb_state,
                         fb_index,
                     )),
-                    Err(primary_err) => Err(build_rescan_failure_error(
-                        request.operation_id,
-                        Some(primary_err),
-                        rescan_err,
-                        fb_state,
-                        fb_index,
-                    )),
+                    Err(primary_err) => {
+                        // R3-09：主错误已标明 writeSucceeded=true 且写后重扫失败时，同样兜底使旧撤销栈失效
+                        let write_succeeded = primary_err
+                            .details
+                            .as_ref()
+                            .and_then(|d| d.get("writeSucceeded"))
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        if write_succeeded
+                            && self
+                                .undo_stack()
+                                .get_repo_state(
+                                    &self.repo_id,
+                                    &self.canonical_git_dir,
+                                    self.physical_identity(),
+                                )
+                                .can_undo
+                        {
+                            self.undo_stack().record_skipped_reason(
+                                &self.canonical_git_dir,
+                                self.physical_identity(),
+                                "写操作已生效但后置步骤与写后重扫均失败，已清理过期撤销栈顶"
+                                    .to_string(),
+                            );
+                        }
+                        Err(build_rescan_failure_error(
+                            request.operation_id,
+                            Some(primary_err),
+                            rescan_err,
+                            fb_state,
+                            fb_index,
+                        ))
+                    }
                 }
             }
         }

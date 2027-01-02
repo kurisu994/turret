@@ -279,7 +279,7 @@ pub(super) fn ensure_no_pull_integration_locks(
 /// - 覆盖 `rebase-merge`、`rebase-apply`、`MERGE_HEAD`、`CHERRY_PICK_HEAD`、`REVERT_HEAD`、`BISECT_LOG`、`BISECT_START`
 ///   以及包含有效非注释指令行的 `sequencer/todo`；
 /// - 绝不将 `git rebase --continue` 正常完成后 Git 合法保留的单独伪引用 `REBASE_HEAD` 误判为进行中的变基操作。
-pub(super) fn collect_active_git_operation_markers(git_dir: &Path) -> Vec<&'static str> {
+pub(crate) fn collect_active_git_operation_markers(git_dir: &Path) -> Vec<&'static str> {
     const ACTIVE_MARKERS: [&str; 7] = [
         "rebase-merge",
         "rebase-apply",

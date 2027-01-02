@@ -270,8 +270,8 @@ pub(crate) use snapshot::{
     scan_repo_snapshot_with_expected_identity, scan_repo_snapshot_with_expected_identity_and_envs,
 };
 pub(crate) use status::{
-    parse_ls_files_stage_debug_z, IndexDebugEntry, CE_SEMANTIC_FLAGS_MASK, CE_SKIP_WORKTREE_FLAG,
-    CE_VALID_FLAG,
+    parse_ls_files_stage_debug_z, IndexDebugEntry, CE_INTENT_TO_ADD_FLAG, CE_SEMANTIC_FLAGS_MASK,
+    CE_SKIP_WORKTREE_FLAG, CE_VALID_FLAG,
 };
 use status::{parse_ls_files_stage_z, parse_porcelain_v1_z_entries};
 use svg_audit::parse_and_audit_svg;

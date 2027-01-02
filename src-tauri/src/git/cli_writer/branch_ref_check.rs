@@ -88,7 +88,7 @@ pub(super) async fn probe_local_branch_ref_state(
 /// 严格校验 `git show-ref --verify -- <full_ref>` 在非零退出时是否确凿表示引用不存在（R3-P1-05）：
 /// - 仅在退出码为 1 且 stderr 为空，或 Git 2.54+ 在 C locale 下退出码为 128 且 stderr 精确匹配
 ///   `fatal: '<full_ref>' - not a valid ref` 时返回 `true`；其他非零退出一律按探测异常处理。
-pub(super) fn is_show_ref_verify_confirmed_absent(
+pub(crate) fn is_show_ref_verify_confirmed_absent(
     status_code: Option<i32>,
     stderr: &str,
     full_ref: &str,
@@ -106,7 +106,7 @@ pub(super) fn is_show_ref_verify_confirmed_absent(
 /// 严格解析 `git show-ref --verify -- <full_ref>` 退出码为 0 时的标准输出（R3-P1-05）：
 /// - 必须恰有一行非空输出 `<40/64位十六进制OID> <full_ref>`；
 /// - 任何空输出、多行输出、缺失分隔符、引用名不匹配或非法 OID 均返回 `Err`，绝不误判为引用不存在。
-pub(super) fn parse_show_ref_verify_output(stdout: &str, full_ref: &str) -> Result<String, String> {
+pub(crate) fn parse_show_ref_verify_output(stdout: &str, full_ref: &str) -> Result<String, String> {
     let mut non_empty_lines = stdout
         .lines()
         .map(|line| line.trim_end_matches('\r'))
@@ -223,7 +223,7 @@ fn read_optional_worktree_metadata_file(path: &Path) -> Result<Option<String>, S
 }
 
 /// 检查单个工作树对应的 per-worktree `git_dir` 是否正通过 HEAD、Rebase（含 Detached HEAD 阶段）或 Bisect 占用目标分支（RES-R1-P1-10 / R3-P1-03）
-pub(super) fn worktree_git_dir_occupies_branch(
+pub(crate) fn worktree_git_dir_occupies_branch(
     wt_git_dir: &Path,
     full_ref: &str,
     short_name: &str,

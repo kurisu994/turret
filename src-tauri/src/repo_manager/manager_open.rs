@@ -106,6 +106,7 @@ impl RepoManager {
             let git_env_overrides = Arc::clone(&self.git_env_overrides);
             let isolated_trash_policy = Arc::clone(&self.isolated_trash_policy);
             let version_listeners = Arc::clone(&self.version_listeners);
+            let undo_stack = Arc::clone(&self.undo_stack);
             let init_repo_id = repo_id.clone();
             let init_canonical = canonical.clone();
             let init_coordinator = Arc::clone(&coordinator);
@@ -163,11 +164,14 @@ impl RepoManager {
                     let (handle, reused) = RepoHandle::create_or_reuse_with_coordinator(
                         init_canonical,
                         scan,
-                        env_state,
-                        git_env_overrides,
-                        isolated_trash_policy,
                         init_coordinator,
-                        version_listeners,
+                        super::handle::RepoHandleRuntimeDeps {
+                            env_state,
+                            git_env_overrides,
+                            isolated_trash_policy,
+                            version_listeners,
+                            undo_stack,
+                        },
                     );
                     if reused {
                         reused_flag.store(true, Ordering::SeqCst);

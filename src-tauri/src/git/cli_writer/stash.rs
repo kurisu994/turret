@@ -18,9 +18,8 @@ pub use super::stash_apply::{
 };
 #[cfg(test)]
 pub(super) use super::stash_apply::{
-    stash_apply_with_hooks, stash_drop_with_before_lock_hook, stash_drop_with_hooks,
+    stash_apply_with_hooks, stash_drop_with_before_lock_hook,
     stash_pop_with_before_drop_lock_hook, stash_pop_with_hooks, StashApplyPopTestHooks,
-    StashDropTestHooks,
 };
 pub use super::stash_save::stash_save_for_session;
 #[cfg(test)]

@@ -29,6 +29,7 @@ use process::{
     wait_stream_until_deadline, wait_stream_until_deadline_cancellable, PipeStreamKind,
 };
 pub(crate) use refs::find_in_packed_refs_bytes;
+pub(crate) use refs::probe_operation_state as probe_operation_state_fs_readonly;
 use refs::{
     probe_head_state_with_env_overrides_and_cancel, probe_operation_state, read_loose_ref_bytes_at,
 };

@@ -30,6 +30,8 @@ pub struct RepoManager {
     bookmark_summary_timeout: StdMutex<Duration>,
     /// 多仓窗口绑定表、并发打开保留位表与 Clone 待交付核验表（单一锁，严守 `window_bindings -> registry` 锁序）
     pub(super) window_bindings: StdMutex<WindowBindingState>,
+    /// 按规范化仓库路径独立维护的进程内存撤销栈（不跨应用重启落盘，与同源 `AppState` 与 `RepoHandle` 共享）
+    pub(super) undo_stack: Arc<crate::undo_stack::UndoStackStore>,
     /// 仅测试用：与所属 `AppState` 共享的持久化应用数据目录访问审计日志（W3A-R3-P1-12）
     #[cfg(test)]
     data_dir_access_log: Arc<StdMutex<Vec<(String, PathBuf)>>>,
@@ -53,7 +55,11 @@ impl RepoManager {
     /// 获取进程级全局共享 `RepoManager` 实例
     pub fn shared() -> &'static Arc<RepoManager> {
         static SHARED: OnceLock<Arc<RepoManager>> = OnceLock::new();
-        SHARED.get_or_init(|| Arc::new(RepoManager::new(EnvFixState::shared().clone())))
+        SHARED.get_or_init(|| {
+            let mut mgr = RepoManager::new(EnvFixState::shared().clone());
+            mgr.undo_stack = Arc::clone(crate::undo_stack::UndoStackStore::shared());
+            Arc::new(mgr)
+        })
     }
 }
 /// 默认隔离 Git 环境的临时目录句柄与环境变量集合
@@ -152,6 +158,7 @@ impl RepoManager {
             last_bookmark_error: Arc::new(StdMutex::new(None)),
             bookmark_summary_timeout: StdMutex::new(BOOKMARK_SUMMARY_GIT_TIMEOUT),
             window_bindings: StdMutex::new(WindowBindingState::default()),
+            undo_stack: crate::undo_stack::UndoStackStore::new_shared(),
             #[cfg(test)]
             data_dir_access_log,
         }
@@ -258,9 +265,16 @@ impl RepoManager {
             last_bookmark_error: Arc::new(StdMutex::new(None)),
             bookmark_summary_timeout: StdMutex::new(BOOKMARK_SUMMARY_GIT_TIMEOUT),
             window_bindings: StdMutex::new(WindowBindingState::default()),
+            undo_stack: crate::undo_stack::UndoStackStore::new_shared(),
             #[cfg(test)]
             data_dir_access_log,
         }
+    }
+}
+impl RepoManager {
+    /// 获取当前仓库管理器关联的进程内存撤销栈引用
+    pub fn undo_stack(&self) -> &Arc<crate::undo_stack::UndoStackStore> {
+        &self.undo_stack
     }
 }
 impl RepoManager {

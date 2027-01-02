@@ -11,6 +11,7 @@ use crate::thresholds;
 
 pub use crate::ipc_m11::*;
 pub use crate::ipc_m12::*;
+pub use crate::ipc_m2::*;
 
 /// 冷启动 Git 版本探测超时上限（毫秒），避免阻塞应用冷启动首帧
 pub const GIT_PROBE_TIMEOUT_MS: u64 = 1_500;

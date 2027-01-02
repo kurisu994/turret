@@ -90,7 +90,7 @@ pub(super) async fn verify_write_context_identity_async(
     })?
 }
 
-pub(super) fn check_cancelled(
+pub(crate) fn check_cancelled(
     cancel: Option<&CancellationToken>,
     operation_id: &str,
     message: &str,
@@ -106,7 +106,7 @@ pub(super) fn check_cancelled(
     Ok(())
 }
 
-pub(super) fn ensure_no_external_index_lock(
+pub(crate) fn ensure_no_external_index_lock(
     git_dir: &Path,
     operation_id: &str,
 ) -> Result<(), AppError> {
@@ -141,7 +141,7 @@ pub(super) async fn probe_state_async(
 }
 
 /// 支持写前取消令牌的异步仓库状态探测（取消时优先返回带 `operation_id` 的 `Cancelled` 错误，绝不误报 `GitCliFailed`，P1-R5-07）
-pub(super) async fn probe_state_async_cancellable(
+pub(crate) async fn probe_state_async_cancellable(
     worktree_root: &Path,
     env_state: &EnvFixState,
     extra_envs: &[(OsString, OsString)],
@@ -202,6 +202,7 @@ pub(super) fn commit_precondition_matches(
     index_fp: &IndexFingerprint,
 ) -> bool {
     baseline.head_kind == probe.head_kind
+        && baseline.head_branch == probe.head_branch
         && baseline.head_oid == probe.head_oid
         && baseline.operation_kind == probe.operation_kind
         && baseline.conflict_count == probe.conflict_count
@@ -227,7 +228,7 @@ pub(super) fn path_for_git_env_for_target(target: PlatformTarget, path: &Path) -
 }
 
 /// 为 Git CLI 环境变量或参数准备跨平台路径（在 Windows 下剥离 `\\?\` 扩展前缀，避免 Git 路径匹配异常）
-pub(super) fn path_for_git_env(path: &Path) -> OsString {
+pub(crate) fn path_for_git_env(path: &Path) -> OsString {
     path_for_git_env_for_target(platform::current_platform(), path)
 }
 
@@ -483,7 +484,7 @@ pub(crate) fn build_write_git_command_with_auth_and_envs(
 }
 
 /// 构造绑定指定仓库路径的只读辅助 Git 命令（无论常规或 D0 隔离，一律禁用外部 Hook 与 fsmonitor，并遵循 `GIT_OPTIONAL_LOCKS=0`、`GIT_NO_LAZY_FETCH=1` 约束，P0-R8-04 / P0-R8-05）
-pub(super) fn build_readonly_aux_git_command_for_paths(
+pub(crate) fn build_readonly_aux_git_command_for_paths(
     runner: &ProcessRunner,
     worktree_root: &Path,
     git_dir: &Path,
@@ -552,7 +553,7 @@ pub(super) fn build_readonly_aux_git_command_for_paths(
 }
 
 /// 构造只读辅助 Git 子进程命令：强制带 `--no-optional-locks`、`core.fsmonitor=false`、隔离空 `core.hooksPath` 与 `GIT_OPTIONAL_LOCKS=0`，并透传隔离环境变量（P1-10 / P0-R8-04）
-pub(super) fn build_readonly_aux_git_command(
+pub(crate) fn build_readonly_aux_git_command(
     runner: &ProcessRunner,
     ctx: &WriteContext,
     args: &[OsString],

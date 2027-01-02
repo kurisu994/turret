@@ -43,13 +43,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// 测试专用 Reset 多阶段竞态与重扫失败钩子（允许在真实漏洞窗口精确注入外部变动）
 #[cfg(test)]
 #[derive(Default)]
-pub(super) struct ResetTestHooks {
+pub(crate) struct ResetTestHooks {
     /// 位于入口冻结已发布基线之后、目标提交耗时校验期间/之后（覆盖 W3A-R2-P0-03 切换同 OID 分支漏洞窗口）
-    pub(super) during_target_verify: Option<HistoryBeforeSpawnHook>,
+    pub(crate) during_target_verify: Option<HistoryBeforeSpawnHook>,
     /// 位于所有工作区与保护预检完成之后、临写前 `pre_spawn_check` 之前（覆盖 W3A-R2-P0-04 / P0-10 最后窗口）
-    pub(super) before_spawn: Option<HistoryBeforeSpawnHook>,
+    pub(crate) before_spawn: Option<HistoryBeforeSpawnHook>,
     /// 位于写后重扫完成后、发布前（覆盖 W3A-R2-P1-06 真实重扫失败）
-    pub(super) post_rescan: Option<HistoryBeforeSpawnHook>,
+    pub(crate) post_rescan: Option<HistoryBeforeSpawnHook>,
 }
 
 /// 在不可变仓库会话令牌约束下按 Soft / Mixed / Hard 模式重置当前分支至 `targetCommitOid`
@@ -78,7 +78,7 @@ pub(super) async fn reset_commit_with_before_spawn_hook(
 }
 
 #[cfg(test)]
-pub(super) async fn reset_commit_with_hooks(
+pub(crate) async fn reset_commit_with_hooks(
     handle: &RepoHandle,
     session_token: &RepoSessionToken,
     request: ResetCommitRequest,
@@ -298,6 +298,16 @@ async fn reset_commit_internal(
             HardResetPreSpawnBaselines::default()
         };
 
+        // d04 撤销支持：Reset 写前捕获原 HEAD、Index 及 Hard 模式下被清空的未暂存 tracked 改动
+        let undo_pre = crate::undo_stack::capture_reset_pre_state(
+            handle_ref,
+            &ctx,
+            mode,
+            &target_oid_lower,
+            ctx.cancel.as_ref(),
+        )
+        .await?;
+
         #[cfg(test)]
         if let Some(hook) = before_spawn_hook {
             tokio::task::spawn_blocking(hook).await.map_err(|err| {
@@ -436,11 +446,19 @@ async fn reset_commit_internal(
             ));
         }
 
-        Ok((previous_head_oid, target_oid_lower))
+        let finalize_res =
+            crate::undo_stack::finalize_reset_undo_record(handle_ref, &ctx, undo_pre).await;
+        let undo_outcome =
+            crate::undo_stack::capture::flatten_finalize_outcome("提交 Reset", finalize_res);
+        Ok((previous_head_oid, target_oid_lower, undo_outcome))
     };
 
     let post_closure =
-        move |(previous_head_oid, new_head_oid): (String, String),
+        move |(previous_head_oid, new_head_oid, undo_outcome): (
+            String,
+            String,
+            Result<Option<crate::undo_stack::types::UndoRecord>, String>,
+        ),
               snapshot,
               rescan_err: Option<AppError>| async move {
             let known_outcome = serde_json::json!({
@@ -449,7 +467,7 @@ async fn reset_commit_internal(
                 "mode": mode,
             });
             // W3A-R3-P1-05：最终交付响应前零 await 复核不可变会话令牌，严禁向已关闭/换代会话交付过期快照
-            ensure_wave3a_session_before_delivery(
+            if let Err(session_err) = ensure_wave3a_session_before_delivery(
                 handle_ref,
                 session_token,
                 &op_id_for_post,
@@ -459,8 +477,21 @@ async fn reset_commit_internal(
                 known_outcome.clone(),
                 rescan_err.as_ref(),
                 None,
-            )?;
+            ) {
+                // R2-13：Reset 已生效但会话交付检查失败，先使旧撤销栈失效
+                crate::undo_stack::capture::commit_captured_undo_outcome(
+                    handle_ref,
+                    Err("提交 Reset 已生效但仓库会话已关闭，已清理过期撤销栈顶".to_string()),
+                );
+                return Err(session_err);
+            }
             if let Some(err) = rescan_err {
+                // R2-13：Reset 已生效但写后重扫失败，必须立即使旧撤销栈失效，防止展示或重放陈旧栈顶
+                crate::undo_stack::capture::commit_captured_undo_outcome(
+                    handle_ref,
+                    Err("提交 Reset 已生效但写后重扫失败，已跳过撤销记录并清理过期撤销栈顶"
+                        .to_string()),
+                );
                 return Err(enrich_post_write_rescan_failure_with_status(
                     err,
                     &op_id_for_post,
@@ -471,6 +502,7 @@ async fn reset_commit_internal(
                     None,
                 ));
             }
+            crate::undo_stack::capture::commit_captured_undo_outcome(handle_ref, undo_outcome);
             let resp = ResetCommitResponse {
                 operation_id: op_id_for_post,
                 snapshot: snapshot.clone(),

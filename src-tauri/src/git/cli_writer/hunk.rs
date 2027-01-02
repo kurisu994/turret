@@ -213,6 +213,7 @@ async fn apply_hunk_internal(
     })
     .await
     .map_err(|err| AppError::internal_error(format!("校验 Hunk 写入路径任务失败: {err}")))??;
+    let validated_raw_bytes = validated_write_path.raw_bytes;
     let validated_rel_path = validated_write_path.rel_path;
 
     let write_req = WriteOpRequest::new(request.operation_id.clone()).with_expected_versions(
@@ -221,6 +222,7 @@ async fn apply_hunk_internal(
     );
     let extra_envs = handle.git_env_overrides();
     let handle_for_closure = handle;
+    let handle_for_post = handle;
     let raw_basis = match request.basis {
         DiffBasis::Unstaged => RawDiffBasis::Unstaged,
         DiffBasis::Staged => RawDiffBasis::Staged,
@@ -402,7 +404,18 @@ async fn apply_hunk_internal(
                 // - 常规文件：隔离副本执行反向补丁 + 流式核验未选区域逐字节保真 + 保留权限/ACL/macOS xattr 与资源分支 + 同目录原子替换；
                 // - 已删除文本文件（新侧 /dev/null 且当前仍 Missing）：隔离副本反向创建 + 禁止覆盖原子发布。
                 if request.action == HunkAction::Discard {
-                    match (&source_anchor.target, built_patch.is_deleted_file_recreation) {
+                    // d04 撤销支持：在隔离 Hunk Discard 执行前捕获受影响文件的精确写前内容（超限大文件拒录但不阻断正常 Discard）
+                    let undo_pre = crate::undo_stack::capture_hunk_discard_pre_state(
+                        handle_for_closure,
+                        &ctx,
+                        &canonical_repo_path,
+                        validated_raw_bytes.clone(),
+                        request.hunk_index,
+                        ctx.cancel.as_ref(),
+                    )
+                    .await?;
+                    // R2-08：隔离 Hunk Discard / Recreate 在原子发布前基于实际写入私有临时文件的内容与元数据直接返回写后指纹
+                    let published_fp = match (&source_anchor.target, built_patch.is_deleted_file_recreation) {
                         (
                             HunkWriteTargetAnchor::Unstaged(RawWorktreeFileAnchor::Regular {
                                 identity,
@@ -432,7 +445,7 @@ async fn apply_hunk_internal(
                                 after_temp_prepared_hook,
                                 inject_publish_io_error,
                             })
-                            .await?;
+                            .await?
                         }
                         (HunkWriteTargetAnchor::Unstaged(RawWorktreeFileAnchor::Missing), true) => {
                             execute_isolated_hunk_discard_recreate(
@@ -451,7 +464,7 @@ async fn apply_hunk_internal(
                                     inject_publish_io_error,
                                 },
                             )
-                            .await?;
+                            .await?
                         }
                         (HunkWriteTargetAnchor::Unstaged(RawWorktreeFileAnchor::Missing), false) => {
                             return Err(AppError::stale_state(
@@ -486,9 +499,20 @@ async fn apply_hunk_internal(
                                 request.repo_path
                             )));
                         }
-                    }
+                    };
                     drop(patch_guard);
-                    return Ok(());
+                    let undo_outcome = crate::undo_stack::capture::flatten_finalize_outcome(
+                        "丢弃代码块更改",
+                        crate::undo_stack::finalize_hunk_discard_undo_record(
+                            handle_for_closure,
+                            &ctx,
+                            undo_pre,
+                            &canonical_repo_path,
+                            published_fp,
+                        )
+                        .await,
+                    );
+                    return Ok(undo_outcome);
                 }
 
                 let patch_open_path = patch_guard.file_path().to_path_buf();
@@ -617,13 +641,25 @@ async fn apply_hunk_internal(
                     ));
                 }
 
-                Ok(())
+                Ok::<Result<Option<crate::undo_stack::types::UndoRecord>, String>, AppError>(Ok(
+                    None,
+                ))
             },
             |value, snapshot, rescan_err| async move {
                 if let Some(err) = rescan_err {
+                    // 若 Hunk Discard 已落盘但重扫失败，清理旧栈顶避免继续展示过期撤销项（P1-08 / P2-04）
+                    if matches!(value, Ok(Some(_)) | Err(_)) {
+                        crate::undo_stack::capture::commit_captured_undo_outcome(
+                            handle_for_post,
+                            Err("丢弃代码块更改后写后重扫失败，已跳过撤销记录并清理过期撤销栈顶"
+                                .to_string()),
+                        );
+                    }
                     return Err(err);
                 }
-                Ok((value, snapshot))
+                // P2-04：在写锁释放前的 post_publish 阶段原子交付撤销记录
+                crate::undo_stack::capture::commit_captured_undo_outcome(handle_for_post, value);
+                Ok(((), snapshot))
             },
         )
         .await?;

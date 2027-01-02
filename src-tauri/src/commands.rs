@@ -26,6 +26,7 @@ mod folder_dialog;
 mod history;
 mod m12;
 mod m12_remotes_tags;
+mod m2_undo;
 mod network;
 pub(super) mod operations;
 mod repo;
@@ -85,6 +86,9 @@ pub use m12_remotes_tags::{
     repo_tag_delete_remote_in_state, repo_tag_delete_remote_with_sink,
     repo_tag_delete_remote_with_sink_in_state, repo_tag_push_in_state, repo_tag_push_with_sink,
     repo_tag_push_with_sink_in_state,
+};
+pub use m2_undo::{
+    repo_execute_undo_in_state, repo_get_undo_state_in_state, repo_preview_undo_in_state,
 };
 pub use network::{
     repo_fetch_in_state, repo_fetch_with_sink, repo_fetch_with_sink_in_state, repo_pull_in_state,
@@ -597,4 +601,28 @@ pub async fn repo_tag_delete_remote(
     on_event: tauri::ipc::Channel<ipc::SyncStreamFrame>,
 ) -> Result<ipc::TagDeleteRemoteResponse, ipc::AppError> {
     repo_tag_delete_remote_in_state(&crate::AppState::shared(), request, on_event).await
+}
+
+/// 纯只读查询指定仓库当前的进程内存撤销栈状态摘要（20A.2 真实实现）
+#[tauri::command]
+pub async fn repo_get_undo_state(
+    request: ipc::UndoStateRequest,
+) -> Result<ipc::UndoStateResponse, ipc::AppError> {
+    repo_get_undo_state_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 纯只读预览仓库栈顶撤销操作、检测外部二次修改并签发重验令牌（20A.2 真实实现，绝不消耗备份）
+#[tauri::command]
+pub async fn repo_preview_undo(
+    request: ipc::UndoPreviewRequest,
+) -> Result<ipc::UndoPreviewResponse, ipc::AppError> {
+    repo_preview_undo_in_state(&crate::AppState::shared(), request).await
+}
+
+/// 在单仓串行写队列内重验实时状态与重验令牌并执行本地撤销恢复（20B.1 真实实现，绝不触碰远端）
+#[tauri::command]
+pub async fn repo_execute_undo(
+    request: ipc::ExecuteUndoRequest,
+) -> Result<ipc::ExecuteUndoResponse, ipc::AppError> {
+    repo_execute_undo_in_state(&crate::AppState::shared(), request).await
 }

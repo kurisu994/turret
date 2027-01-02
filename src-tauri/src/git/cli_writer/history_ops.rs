@@ -19,9 +19,7 @@ use std::ffi::OsString;
 
 pub use super::history_reset::reset_commit_for_session;
 #[cfg(test)]
-pub(super) use super::history_reset::{
-    reset_commit_with_before_spawn_hook, reset_commit_with_hooks, ResetTestHooks,
-};
+pub(super) use super::history_reset::reset_commit_with_before_spawn_hook;
 pub use super::history_revert::{
     revert_abort_for_session, revert_commit_for_session, revert_continue_for_session,
 };

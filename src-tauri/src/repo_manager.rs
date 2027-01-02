@@ -73,8 +73,9 @@ use core_types::{
 pub(crate) use core_types::IsolatedTrashPolicy;
 pub use core_types::{
     CanonicalRepoPaths, ReadCommitOutcome, ReadTicket, ReadonlyContext, RecoveryState,
-    RepoSessionToken, RepoSnapshotUpdatedEvent, SessionLaunchPermit, WriteContext, WriteOpOutcome,
-    WriteOpRequest, REPO_SNAPSHOT_UPDATED_EVENT, REPO_WINDOW_LABEL_PREFIX,
+    RepoPhysicalIdentity, RepoSessionToken, RepoSnapshotUpdatedEvent, SessionLaunchPermit,
+    WriteContext, WriteOpOutcome, WriteOpRequest, REPO_SNAPSHOT_UPDATED_EVENT,
+    REPO_WINDOW_LABEL_PREFIX,
 };
 use disk_head::{
     has_valid_git_dir_layout, is_valid_dot_git_pointer_file, probe_disk_head_fast, DiskHeadProbe,

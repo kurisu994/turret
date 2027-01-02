@@ -337,6 +337,13 @@ pub async fn execute_ipc_smoke_report_in_state(
     ))
     .await?;
 
+    // M2 Wave 1A：对仓库级本地撤销栈新增全部 3 个命令执行实际双向 IPC 冒烟分发往返校验
+    Box::pin(verify_m2_wave1a_smoke_commands_in_state(
+        smoke_state,
+        &resolved_dir,
+    ))
+    .await?;
+
     Ok(IpcSmokeReport {
         mode: mode.to_string(),
         registered_command_count: REGISTERED_IPC_COMMANDS.len(),
@@ -350,8 +357,256 @@ pub async fn execute_ipc_smoke_report_in_state(
         layout_900px,
         repo_commit_error_code: repo_commit_err.code,
         ai_generate_error_code: ai_err.code,
-        passed: REGISTERED_IPC_COMMANDS.len() == 63,
+        passed: REGISTERED_IPC_COMMANDS.len() == 66,
     })
+}
+
+async fn verify_m2_wave1a_smoke_commands_in_state(
+    smoke_state: &AppState,
+    resolved_dir: &std::path::Path,
+) -> Result<(), ipc::AppError> {
+    use crate::env_fix::{EnvFixState, ProcessRunner};
+    use crate::ipc::{
+        AppError, AppErrorCode, CommitRequest, ExecuteUndoResponse, HeadKind, UndoPreviewResponse,
+        UndoStateResponse, UNDO_REVALIDATION_TOKEN_PREFIX,
+    };
+    use crate::platform::{self, AuthMode, ExclusiveTempDir, PathResolutionMode};
+    use std::ffi::{OsStr, OsString};
+
+    let sample_token = format!("{UNDO_REVALIDATION_TOKEN_PREFIX}{}", "a".repeat(64));
+    let m2_wave1a_cases: [(&str, serde_json::Value); 3] = [
+        (
+            "repo_get_undo_state",
+            serde_json::json!({ "request": { "repoId": "smoke-repo" } }),
+        ),
+        (
+            "repo_preview_undo",
+            serde_json::json!({ "request": { "repoId": "smoke-repo" } }),
+        ),
+        (
+            "repo_execute_undo",
+            serde_json::json!({
+                "request": {
+                    "repoId": "smoke-repo",
+                    "entryId": "undo-smoke-entry",
+                    "revalidationToken": sample_token,
+                    "allowOverwriteExternalChanges": false,
+                    "operationId": "smoke-m2-w1a-undo",
+                    "expectedStateVersion": 1,
+                }
+            }),
+        ),
+    ];
+    for (cmd_name, cmd_payload) in m2_wave1a_cases {
+        match dispatch_ipc_smoke_in_state(
+            smoke_state,
+            cmd_name,
+            cmd_payload,
+            Some(resolved_dir.to_path_buf()),
+        )
+        .await
+        {
+            Ok(_) => {
+                return Err(AppError::internal_error(format!(
+                    "未注册的冒烟测试仓库意外成功执行了 {cmd_name}"
+                )));
+            }
+            Err(err) if err.code == AppErrorCode::InvalidInput => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    // P2-03：在独占临时目录与隔离 AppState 上执行 3 个 M2 Undo 命令的真实成功往返校验（绝不污染 smoke_state 或真实应用数据）
+    let iso_root = ExclusiveTempDir::new("turret-m2-undo-smoke")
+        .map_err(|err| AppError::io_error(format!("创建 M2 撤销冒烟隔离目录失败: {err}")))?;
+    let iso_data_dir = iso_root.path().join("app-data");
+    let iso_repo_dir = iso_root.path().join("repo");
+    let iso_home = iso_root.path().join("home");
+    let iso_cfg = iso_root.path().join("global.gitconfig");
+    let iso_hooks = iso_root.path().join("empty-hooks");
+    std::fs::create_dir_all(&iso_data_dir)
+        .and_then(|()| std::fs::create_dir_all(&iso_repo_dir))
+        .and_then(|()| std::fs::create_dir_all(&iso_home))
+        .and_then(|()| std::fs::create_dir_all(&iso_hooks))
+        .and_then(|()| std::fs::write(&iso_cfg, b""))
+        .map_err(|err| AppError::io_error(format!("初始化 M2 撤销冒烟隔离环境失败: {err}")))?;
+
+    let env_state = EnvFixState::new();
+    let runner = ProcessRunner::new(env_state.clone());
+    // R2-22：复用 ProcessRunner::build_git_std_command，确保 Windows 下同样应用 CREATE_NO_WINDOW 平台策略
+    let run_smoke_git = |args: &[&str]| -> Result<(), AppError> {
+        let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        let mut cmd = runner.build_git_std_command(
+            None,
+            &os_args,
+            Some(&iso_repo_dir),
+            AuthMode::BackgroundNonInteractive,
+            PathResolutionMode::BuiltinFastPaths,
+        );
+        platform::strip_inherited_git_env(&mut cmd);
+        cmd.env("PATH", env_state.merged_path_env())
+            .env("HOME", &iso_home)
+            .env("USERPROFILE", &iso_home)
+            .env("GIT_CONFIG_GLOBAL", &iso_cfg)
+            .env("GIT_CONFIG_SYSTEM", &iso_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        let out = cmd
+            .output()
+            .map_err(|err| AppError::io_error(format!("启动冒烟 Git 进程失败: {err}")))?;
+        if !out.status.success() {
+            return Err(AppError::internal_error(format!(
+                "冒烟测试 Git 命令 {:?} 失败: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(())
+    };
+    run_smoke_git(&["init", "-b", "main"])?;
+    run_smoke_git(&["config", "user.name", "Turret Smoke"])?;
+    run_smoke_git(&["config", "user.email", "smoke@turret.local"])?;
+    run_smoke_git(&["config", "commit.gpgsign", "false"])?;
+    let hooks_str = iso_hooks.to_string_lossy().into_owned();
+    run_smoke_git(&["config", "core.hooksPath", &hooks_str])?;
+    std::fs::write(iso_repo_dir.join("smoke.txt"), "m2 smoke payload\n")
+        .map_err(|err| AppError::io_error(format!("写入冒烟测试文件失败: {err}")))?;
+    run_smoke_git(&["add", "smoke.txt"])?;
+
+    let iso_state = AppState::with_data_dir(&iso_data_dir);
+    iso_state.set_git_env_overrides(vec![
+        (OsString::from("HOME"), iso_home.as_os_str().to_os_string()),
+        (
+            OsString::from("USERPROFILE"),
+            iso_home.as_os_str().to_os_string(),
+        ),
+        (
+            OsString::from("GIT_CONFIG_GLOBAL"),
+            iso_cfg.as_os_str().to_os_string(),
+        ),
+        (
+            OsString::from("GIT_CONFIG_SYSTEM"),
+            iso_cfg.as_os_str().to_os_string(),
+        ),
+        (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+        (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")),
+        (OsString::from("GIT_AUTHOR_NAME"), OsString::from("Turret Smoke")),
+        (
+            OsString::from("GIT_AUTHOR_EMAIL"),
+            OsString::from("smoke@turret.local"),
+        ),
+        (
+            OsString::from("GIT_AUTHOR_DATE"),
+            OsString::from("1700000000 +0000"),
+        ),
+        (
+            OsString::from("GIT_COMMITTER_NAME"),
+            OsString::from("Turret Smoke"),
+        ),
+        (
+            OsString::from("GIT_COMMITTER_EMAIL"),
+            OsString::from("smoke@turret.local"),
+        ),
+        (
+            OsString::from("GIT_COMMITTER_DATE"),
+            OsString::from("1700000000 +0000"),
+        ),
+    ]);
+
+    let opened = commands::repo_open_in_state(
+        &iso_state,
+        iso_repo_dir.to_string_lossy().into_owned(),
+        None,
+        None,
+    )
+    .await?;
+    let committed = commands::repo_commit_in_state(
+        &iso_state,
+        CommitRequest {
+            repo_id: opened.repo_id.clone(),
+            subject: "chore: m2 smoke root commit".to_string(),
+            body: String::new(),
+            amend: false,
+            no_verify: false,
+            operation_id: "smoke-m2-commit".to_string(),
+            expected_state_version: opened.state_version,
+            expected_index_version: opened.index_version,
+        },
+    )
+    .await?;
+
+    let state_val = dispatch_ipc_smoke_in_state(
+        &iso_state,
+        "repo_get_undo_state",
+        serde_json::json!({ "request": { "repoId": opened.repo_id } }),
+        Some(iso_data_dir.clone()),
+    )
+    .await?;
+    let undo_state: UndoStateResponse = serde_json::from_value(state_val)
+        .map_err(|err| AppError::serialization_error(format!("反序列化冒烟撤销状态失败: {err}")))?;
+    if !undo_state.can_undo || undo_state.stack_depth != 1 {
+        return Err(AppError::internal_error(
+            "M2 撤销冒烟校验失败：提交后栈深度或可撤销标记不符预期",
+        ));
+    }
+    let entry_id = undo_state
+        .top_entry
+        .as_ref()
+        .map(|e| e.entry_id.clone())
+        .ok_or_else(|| AppError::internal_error("M2 撤销冒烟校验失败：缺少栈顶撤销条目"))?;
+
+    let preview_val = dispatch_ipc_smoke_in_state(
+        &iso_state,
+        "repo_preview_undo",
+        serde_json::json!({
+            "request": {
+                "repoId": opened.repo_id,
+                "expectedEntryId": entry_id,
+            }
+        }),
+        Some(iso_data_dir.clone()),
+    )
+    .await?;
+    let preview: UndoPreviewResponse = serde_json::from_value(preview_val)
+        .map_err(|err| AppError::serialization_error(format!("反序列化冒烟撤销预览失败: {err}")))?;
+    if preview.has_external_changes || preview.entry_id != entry_id {
+        return Err(AppError::internal_error(
+            "M2 撤销冒烟校验失败：干净提交预览结果异常",
+        ));
+    }
+
+    let exec_val = dispatch_ipc_smoke_in_state(
+        &iso_state,
+        "repo_execute_undo",
+        serde_json::json!({
+            "request": {
+                "repoId": opened.repo_id,
+                "entryId": preview.entry_id,
+                "revalidationToken": preview.revalidation_token,
+                "allowOverwriteExternalChanges": false,
+                "operationId": "smoke-m2-undo-exec",
+                "expectedStateVersion": committed.state_version,
+                "expectedIndexVersion": committed.index_version,
+            }
+        }),
+        Some(iso_data_dir),
+    )
+    .await?;
+    let exec_resp: ExecuteUndoResponse = serde_json::from_value(exec_val)
+        .map_err(|err| AppError::serialization_error(format!("反序列化冒烟撤销执行响应失败: {err}")))?;
+    if exec_resp.remaining_undo_count != 0
+        || exec_resp.overwrote_external_changes
+        || exec_resp.snapshot.head_kind != HeadKind::Unborn
+    {
+        return Err(AppError::internal_error(
+            "M2 撤销冒烟校验失败：执行撤销后未恢复至预期的 Unborn 状态",
+        ));
+    }
+
+    let _ = commands::repo_close_in_state(&iso_state, opened.repo_id).await;
+    drop(iso_root);
+    Ok(())
 }
 
 async fn verify_wave4a_smoke_commands_in_state(

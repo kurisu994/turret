@@ -345,6 +345,7 @@ pub struct AppState {
     pub env_fix: crate::env_fix::EnvFixState,
     pub repo_manager: Arc<crate::repo_manager::RepoManager>,
     pub watcher_registry: Arc<crate::watcher::RepoWatcherRegistry>,
+    pub undo_stack: Arc<crate::undo_stack::UndoStackStore>,
     trash_policy: AppTrashPolicy,
     /// 仅测试用：与所属 `RepoManager` 共享的持久化应用数据目录访问审计日志（W3A-R3-P1-12）
     #[cfg(test)]
@@ -357,12 +358,14 @@ impl AppState {
         let repo_manager = Arc::clone(crate::repo_manager::RepoManager::shared());
         let watcher_registry = Arc::clone(crate::watcher::RepoWatcherRegistry::shared());
         repo_manager.set_watcher_registry(Arc::clone(&watcher_registry));
+        let undo_stack = Arc::clone(repo_manager.undo_stack());
         #[cfg(test)]
         let data_dir_access_log = repo_manager.test_data_dir_access_log_handle();
         Self {
             env_fix: crate::env_fix::EnvFixState::shared().clone(),
             repo_manager,
             watcher_registry,
+            undo_stack,
             trash_policy: AppTrashPolicy::ProcessDefault,
             #[cfg(test)]
             data_dir_access_log,
@@ -374,12 +377,14 @@ impl AppState {
         let repo_manager = crate::repo_manager::RepoManager::new_shared(env_fix.clone());
         let watcher_registry = crate::watcher::RepoWatcherRegistry::new_shared();
         repo_manager.set_watcher_registry(Arc::clone(&watcher_registry));
+        let undo_stack = Arc::clone(repo_manager.undo_stack());
         #[cfg(test)]
         let data_dir_access_log = repo_manager.test_data_dir_access_log_handle();
         Self {
             env_fix,
             repo_manager,
             watcher_registry,
+            undo_stack,
             trash_policy: AppTrashPolicy::ProcessDefault,
             #[cfg(test)]
             data_dir_access_log,
@@ -403,6 +408,7 @@ impl AppState {
             data_dir_buf,
             Arc::clone(&watcher_registry),
         );
+        let undo_stack = Arc::clone(repo_manager.undo_stack());
         #[cfg(test)]
         let data_dir_access_log = repo_manager.test_data_dir_access_log_handle();
         // 与 RepoManager 共享构造期单次冻结结果（P0-07：确保冻结失败状态在 AppState 与独立 RepoHandle 入口 100% 同源传递）
@@ -417,6 +423,7 @@ impl AppState {
             env_fix,
             repo_manager,
             watcher_registry,
+            undo_stack,
             trash_policy: AppTrashPolicy::Isolated(frozen_trash),
             #[cfg(test)]
             data_dir_access_log,

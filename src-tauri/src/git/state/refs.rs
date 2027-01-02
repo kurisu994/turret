@@ -431,7 +431,7 @@ pub(crate) fn find_in_packed_refs_bytes(content: &[u8], ref_name: &[u8]) -> Opti
 
 /// 严格按 `Rebasing > Merging > CherryPicking > Reverting > None` 优先级探测正在进行的操作，
 /// 并明确拒绝 `git am`（`rebase-apply/applying`）以免误判为变基
-pub(super) fn probe_operation_state(
+pub(crate) fn probe_operation_state(
     git_dir: &Path,
 ) -> Result<(RepoOperationKind, Option<u32>, Option<u32>), AppError> {
     let rebase_merge = git_dir.join("rebase-merge");

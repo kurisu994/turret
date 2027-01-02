@@ -180,6 +180,10 @@ impl OperationExitRequest {
 }
 
 mod write_support;
+pub(crate) use write_support::{
+    build_readonly_aux_git_command_for_paths, build_write_git_command_with_auth_and_envs,
+    check_cancelled, ensure_no_external_index_lock, path_for_git_env,
+};
 #[cfg(test)]
 pub(crate) use sync_command::build_sync_git_command as build_sync_git_command_for_test;
 #[cfg(test)]
@@ -187,7 +191,6 @@ pub(crate) use write_support::build_write_git_command_with_auth_and_envs as buil
 #[cfg(test)]
 use write_support::{
     build_readonly_aux_git_command, build_write_git_command, build_write_git_command_with_auth,
-    build_write_git_command_with_auth_and_envs, path_for_git_env,
 };
 mod stage;
 pub use stage::{stage_paths, unstage_paths};
@@ -201,7 +204,7 @@ use stage_paths_guard::{validate_single_write_path, validate_write_repo_paths_sy
 mod commit;
 pub use commit::commit;
 #[cfg(test)]
-use commit::commit_internal;
+pub(crate) use commit::commit_internal;
 mod commit_oid;
 #[cfg(test)]
 use commit_oid::{
@@ -227,9 +230,14 @@ pub(crate) use branch_validate::{
     validate_merge_branch_request, validate_rebase_branch_request,
 };
 mod ignored_worktree;
+pub(crate) use ignored_worktree::collect_active_git_operation_markers;
 #[cfg(test)]
 use ignored_worktree::IgnoredWorktreePaths;
 mod branch_ref_check;
+pub(crate) use branch_ref_check::{
+    is_show_ref_verify_confirmed_absent, parse_show_ref_verify_output,
+    worktree_git_dir_occupies_branch,
+};
 mod branch_remote_config;
 mod branch_remote_refspec;
 mod branch_remote_rollback;
@@ -237,9 +245,7 @@ mod branch_remote_track;
 mod ignored_tree_check;
 #[cfg(test)]
 use branch_ref_check::{
-    is_show_ref_verify_confirmed_absent, parse_show_ref_verify_output,
     parse_worktree_porcelain_branch_owner, trace2_post_checkout_hook_failure,
-    worktree_git_dir_occupies_branch,
 };
 #[cfg(test)]
 use branch_remote_refspec::resolve_forward_tracking_ref;
@@ -438,7 +444,9 @@ mod discard_index;
 mod discard_prepare;
 mod identity_guard;
 #[cfg(test)]
-use discard::{discard_files_with_hooks, resolve_default_trash_target, DiscardTestHooks};
+pub(crate) use discard::{discard_files_with_hooks, DiscardTestHooks};
+#[cfg(test)]
+use discard::resolve_default_trash_target;
 pub use discard::{
     discard_files, discard_files_for_session_with_trash_target, discard_files_with_trash_target,
     probe_discard_expected_target_sync,
@@ -463,6 +471,7 @@ mod wave3a_gitlink_guard;
 mod wave3a_merge_sim;
 mod wave3a_support;
 mod stash_reflog;
+pub(crate) use stash_reflog::acquire_common_dir_stash_mutex_cancellable;
 mod stash_save_evidence;
 mod stash_save;
 mod stash_apply_sim;
@@ -476,9 +485,9 @@ pub use stash::{
 };
 #[cfg(test)]
 use stash::{
-    stash_apply_with_hooks, stash_drop_with_before_lock_hook, stash_drop_with_hooks,
+    stash_apply_with_hooks, stash_drop_with_before_lock_hook,
     stash_pop_with_before_drop_lock_hook, stash_pop_with_hooks, stash_save_with_after_push_hook,
-    stash_save_with_hooks, StashApplyPopTestHooks, StashDropTestHooks, StashSaveTestHooks,
+    stash_save_with_hooks, StashApplyPopTestHooks, StashSaveTestHooks,
 };
 mod history_revert_continue_guard;
 mod history_revert_guard;
@@ -493,9 +502,9 @@ pub use history_ops::{
 };
 #[cfg(test)]
 use history_ops::{
-    reset_commit_with_before_spawn_hook, reset_commit_with_hooks, revert_abort_with_hooks,
+    reset_commit_with_before_spawn_hook, revert_abort_with_hooks,
     revert_commit_with_before_spawn_hook, revert_commit_with_hooks, revert_continue_with_hooks,
-    ResetTestHooks, RevertTestHooks,
+    RevertTestHooks,
 };
 mod sync_force_push_target;
 #[cfg(test)]
@@ -579,6 +588,15 @@ pub(crate) use tags_remote::{
 pub use tags_remote::{
     tag_delete_remote, tag_delete_remote_for_session_with_env, tag_delete_remote_with_env,
     tag_push, tag_push_for_session_with_env, tag_push_with_env,
+};
+
+#[cfg(test)]
+pub(crate) use history_reset::{reset_commit_with_hooks, ResetTestHooks};
+#[cfg(test)]
+pub(crate) use stash_apply::stash_drop_with_hooks;
+#[cfg(test)]
+pub(crate) use stash_reflog::{
+    detect_files_ref_backend_compat_sync, parse_show_ref_format_output, StashDropTestHooks,
 };
 
 #[cfg(test)]

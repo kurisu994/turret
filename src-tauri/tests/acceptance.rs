@@ -512,7 +512,7 @@ fn contract_ipc_command_registry_and_action_events_match_shared_fixtures() {
         .map(|s| (*s).to_string())
         .collect();
 
-    assert_eq!(fixture_names.len(), 63);
+    assert_eq!(fixture_names.len(), 66);
     assert_eq!(
         rust_names, fixture_names,
         "Rust REGISTERED_IPC_COMMANDS and shared fixture ipc-commands.json must have empty bidirectional diff"
@@ -1048,13 +1048,13 @@ fn contract_m11_golden_and_commands_match_shared_fixtures() {
         RepoIdentityPatchOp::Clear
     );
 
-    // 5. 校验共享 ipc-commands.json（63 命令，含全部 M1.1、Wave 2A、Wave 3A 与 Wave 4A 命令）与 REGISTERED_IPC_COMMANDS 严格一致
+    // 5. 校验共享 ipc-commands.json（66 命令，含全部 M1.1、M1.2 与 M2 Wave 1A 命令）与 REGISTERED_IPC_COMMANDS 严格一致
     let commands_doc = load_fixture(IPC_COMMANDS_FIXTURE);
     let commands_arr = commands_doc["commands"]
         .as_array()
         .expect("ipc-commands.json commands array");
-    assert_eq!(commands_arr.len(), 63);
-    assert_eq!(REGISTERED_IPC_COMMANDS.len(), 63);
+    assert_eq!(commands_arr.len(), 66);
+    assert_eq!(REGISTERED_IPC_COMMANDS.len(), 66);
 
     let fixture_names: BTreeSet<&str> = commands_arr
         .iter()
@@ -1627,7 +1627,7 @@ fn contract_ipc_bidirectional_smoke_dispatch() {
         .await
         .expect("execute_ipc_smoke_report must succeed");
         assert!(report.passed);
-        assert_eq!(report.registered_command_count, 63);
+        assert_eq!(report.registered_command_count, 66);
         assert_eq!(report.main_window_label.as_deref(), Some("main"));
         assert_eq!(report.ping.pong, "pong");
         assert_eq!(report.bootstrap.app_name, "Turret");

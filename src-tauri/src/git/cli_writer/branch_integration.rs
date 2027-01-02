@@ -299,6 +299,34 @@ async fn checkout_ref_internal(
 
                 let (_trace2_guard, trace2_path) =
                     create_branch_trace2_path("turret-checkout-trace2").await?;
+                let (checkout_undo_label, expected_post_head) = match &resolved_target {
+                    ResolvedCheckoutTarget::LocalBranch {
+                        short_name,
+                        target_oid,
+                    } => (
+                        short_name.clone(),
+                        crate::undo_stack::types::CapturedHeadState::Branch {
+                            branch_ref: format!("refs/heads/{short_name}"),
+                            short_name: short_name.clone(),
+                            oid: target_oid.to_ascii_lowercase(),
+                        },
+                    ),
+                    ResolvedCheckoutTarget::DetachedCommit(oid) => (
+                        format!("提交 {}", &oid[..oid.len().min(8)]),
+                        crate::undo_stack::types::CapturedHeadState::Detached {
+                            oid: oid.to_ascii_lowercase(),
+                        },
+                    ),
+                };
+                // d04 撤销支持：切换分支/检出前捕获原 HEAD、权威 Index、预期目标 HEAD 与 Unborn 切前存在路径（R3-06）
+                let undo_pre = crate::undo_stack::capture_checkout_pre_state(
+                    handle_ref,
+                    &ctx,
+                    &checkout_undo_label,
+                    expected_post_head,
+                    ctx.cancel.as_ref(),
+                )
+                .await?;
                 let mut cmd = build_write_git_command_with_auth_and_envs(
                     &runner,
                     &ctx,
@@ -388,6 +416,15 @@ async fn checkout_ref_internal(
                     )
                     .await
                     {
+                        // R3-09：Checkout 写入已生效（writeSucceeded=true）但 post-checkout Hook 失败走 Err 返回，
+                        // 必须立即使旧撤销栈失效并记录原因（绝不保留陈旧栈顶，也不将失败写入入栈）
+                        crate::undo_stack::capture::commit_captured_undo_outcome(
+                            handle_ref,
+                            Err(
+                                "切换分支已生效（HEAD 已切换），但 post-checkout Hook 执行失败，已跳过撤销记录并清理过期撤销栈顶"
+                                    .to_string(),
+                            ),
+                        );
                         return Err(hook_err);
                     }
                     return Err(classify_branch_write_error(
@@ -398,16 +435,42 @@ async fn checkout_ref_internal(
                         None,
                     ));
                 }
-                Ok::<(), AppError>(())
+                let finalize_res =
+                    crate::undo_stack::finalize_checkout_undo_record(handle_ref, &ctx, undo_pre)
+                        .await;
+                let undo_outcome =
+                    crate::undo_stack::capture::flatten_finalize_outcome("切换分支", finalize_res);
+                Ok::<Result<Option<crate::undo_stack::types::UndoRecord>, String>, AppError>(
+                    undo_outcome,
+                )
             },
-            move |(), snapshot, rescan_err| async move {
-                assemble_branch_response_in_write_lock(
+            move |undo_outcome, snapshot, rescan_err| async move {
+                match assemble_branch_response_in_write_lock(
                     handle,
                     op_id_for_post,
                     snapshot,
                     rescan_err,
                 )
                 .await
+                {
+                    Ok((resp, snap)) => {
+                        // P2-04：在写锁内 post_publish 阶段提交撤销记录，保证发布与入栈有序
+                        crate::undo_stack::capture::commit_captured_undo_outcome(
+                            handle,
+                            undo_outcome,
+                        );
+                        Ok((resp, snap))
+                    }
+                    Err(err) => {
+                        // R2-13：切换分支写入已生效但写后刷新失败，必须使旧撤销栈失效以防陈旧栈顶误撤销
+                        crate::undo_stack::capture::commit_captured_undo_outcome(
+                            handle,
+                            Err("切换分支已生效但写后刷新失败，已跳过撤销记录并清理过期撤销栈顶"
+                                .to_string()),
+                        );
+                        Err(err)
+                    }
+                }
             },
         ))
         .await?;
@@ -525,6 +588,17 @@ pub async fn merge_branch(
                 )
                 .await?;
 
+                // d04 撤销支持：合并前捕获当前 HEAD、权威 Index 及既有本地工作区/暂存改动（携带冻结源 OID 供写后归属校验，P0-02 / R2-10 / R2-21）
+                let undo_pre = crate::undo_stack::capture_merge_pre_state(
+                    handle,
+                    &ctx,
+                    &source_ref,
+                    &resolved_source_oid,
+                    no_fast_forward,
+                    ctx.cancel.as_ref(),
+                )
+                .await?;
+
                 // 当 `no_fast_forward == false` 时不传 `--ff`，完整尊重仓库 `merge.ff`（`only`/`false`）配置；
                 // 传冻结后的提交 OID 彻底避免同名标签歧义与确认后漂移，并启用 `--no-overwrite-ignore` 保护忽略文件
                 let mut args = vec![
@@ -579,16 +653,43 @@ pub async fn merge_branch(
                         post_probe.as_ref(),
                     ));
                 }
-                Ok::<(), AppError>(())
+                let finalize_res =
+                    crate::undo_stack::finalize_merge_undo_record(handle, &ctx, undo_pre).await;
+                let undo_outcome = crate::undo_stack::capture::flatten_finalize_outcome(
+                    "合并分支",
+                    finalize_res,
+                );
+                Ok::<Result<Option<crate::undo_stack::types::UndoRecord>, String>, AppError>(
+                    undo_outcome,
+                )
             },
-            move |(), snapshot, rescan_err| async move {
-                assemble_branch_response_in_write_lock(
+            move |undo_outcome, snapshot, rescan_err| async move {
+                match assemble_branch_response_in_write_lock(
                     handle,
                     op_id_for_post,
                     snapshot,
                     rescan_err,
                 )
                 .await
+                {
+                    Ok((resp, snap)) => {
+                        // P2-04：在写锁内 post_publish 阶段提交撤销记录，绝不吞错且保证入栈顺序与快照发布一致
+                        crate::undo_stack::capture::commit_captured_undo_outcome(
+                            handle,
+                            undo_outcome,
+                        );
+                        Ok((resp, snap))
+                    }
+                    Err(err) => {
+                        // R2-13：合并写入已生效但写后刷新失败，必须使旧撤销栈失效以防陈旧栈顶误撤销
+                        crate::undo_stack::capture::commit_captured_undo_outcome(
+                            handle,
+                            Err("合并分支已生效但写后刷新失败，已跳过撤销记录并清理过期撤销栈顶"
+                                .to_string()),
+                        );
+                        Err(err)
+                    }
+                }
             },
         ))
         .await?;

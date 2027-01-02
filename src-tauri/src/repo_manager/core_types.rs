@@ -137,6 +137,11 @@ impl RepoSessionToken {
             self.closed_notify.notify_waiters();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn mark_closed_for_test(&self) {
+        self.mark_closed();
+    }
 }
 
 /// 获取短期内存互斥锁（遇毒化时平滑恢复内部状态，绝不跨 `.await` 持有）
@@ -189,6 +194,8 @@ pub struct WriteOpRequest {
     pub expected_state_version: Option<u64>,
     /// 期望的当前 Index 版本号，落后或不匹配时拒绝写入并返回 `StaleState`
     pub expected_index_version: Option<u64>,
+    /// 仅供本次写前盘面同步与写后公共重扫附加的受控只读 Git 环境变量覆盖（例如本地撤销禁用外部过滤器，不污染写锁内真实配置探测，R3-11）
+    pub extra_git_env_overrides: Vec<(OsString, OsString)>,
 }
 
 impl WriteOpRequest {
@@ -198,6 +205,7 @@ impl WriteOpRequest {
             operation_id: operation_id.into(),
             expected_state_version: None,
             expected_index_version: None,
+            extra_git_env_overrides: Vec::new(),
         }
     }
 
@@ -211,6 +219,23 @@ impl WriteOpRequest {
         self.expected_index_version = expected_index_version;
         self
     }
+
+    /// 为本次写前盘面同步与写后公共重扫附加受控只读 Git 环境变量覆盖（如本地撤销过滤器隔离，R3-11）
+    pub fn with_extra_git_env_overrides(
+        mut self,
+        overrides: Vec<(OsString, OsString)>,
+    ) -> Self {
+        self.extra_git_env_overrides = overrides;
+        self
+    }
+}
+
+/// 跨平台仓库物理目录节点身份三元组（工作区根、git_dir、common_dir），用于同路径换仓隔离（P1-01）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RepoPhysicalIdentity {
+    pub worktree_identity: crate::platform::FileIdentity,
+    pub git_dir_identity: crate::platform::FileIdentity,
+    pub common_dir_identity: crate::platform::FileIdentity,
 }
 
 /// 传递给写操作异步闭包的仓库上下文（持有写锁期间有效）

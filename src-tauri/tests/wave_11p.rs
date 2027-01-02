@@ -950,13 +950,13 @@ fn wave_11p_ipc_command_registry_bidirectional_diff_62_commands() {
     assert_eq!(manifest.version, "v11P-1");
     assert_eq!(
         manifest.commands.len(),
-        63,
-        "ipc-commands.json must declare strictly 63 commands"
+        66,
+        "ipc-commands.json must declare strictly 66 commands"
     );
     assert_eq!(
         REGISTERED_IPC_COMMANDS.len(),
-        63,
-        "REGISTERED_IPC_COMMANDS must register strictly 63 commands"
+        66,
+        "REGISTERED_IPC_COMMANDS must register strictly 66 commands"
     );
 
     let mut manifest_set = BTreeSet::new();

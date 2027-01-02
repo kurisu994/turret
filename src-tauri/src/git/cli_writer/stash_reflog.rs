@@ -60,7 +60,7 @@ fn get_or_create_common_dir_stash_mutex(common_dir: &Path) -> Arc<AsyncMutex<()>
 /// 为共享同一规范 `common_dir` 的全部工作树（主工作树与 linked worktree）获取进程内 Stash 引用写互斥锁（W3A-R4-P0-04）：
 /// - 始终在各自 `RepoHandle` 的单仓写队列内部调用（统一分层锁序 `write_mutex(git_dir) -> stash_mutex(common_dir)`），无环绝不死锁；
 /// - 排队等待期间使用零宏 `std::future::poll_fn` 实时响应 `cancel` 与 `session_token` 关闭。
-pub(super) async fn acquire_common_dir_stash_mutex_cancellable(
+pub(crate) async fn acquire_common_dir_stash_mutex_cancellable(
     common_dir: &Path,
     operation_id: &str,
     op_label: &str,
@@ -158,19 +158,25 @@ pub(super) async fn acquire_common_dir_stash_mutex_cancellable(
     .await
 }
 
-/// 写锁内实时枚举得到的单条 Stash reflog 身份定位
+/// 写锁内实时枚举得到的单条 Stash reflog 身份定位与消息
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LiveStashRefEntry {
     pub(super) stash_oid: String,
     pub(super) ref_name: String,
     pub(super) base_commit_oid: Option<String>,
+    pub(super) message: String,
 }
 
-/// 按 OID 校验删除 Stash 的结构化结果（精确区分已删、已消失、重复歧义与外部锁）
+/// 按 OID 校验删除 Stash 的结构化结果（精确区分已删、已消失、重复歧义与外部锁，并携带实际成功定位轮次的写前快照供撤销栈校验，R2-01 / R2-02）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AtomicStashDropOutcome {
-    /// 校验与标准 Git 原语删除全部成功
-    Dropped,
+    /// 校验与标准 Git 原语删除全部成功，返回实际成功定位轮次的完整写前列表、精确位置与 `logs/refs/stash` 原始字节
+    Dropped {
+        pre_entries: Vec<LiveStashRefEntry>,
+        dropped_index: usize,
+        is_files_backend: bool,
+        pre_logs_bytes: Option<Vec<u8>>,
+    },
     /// 目标 OID 已不在 `refs/stash` reflog 中（零误删）
     NotFound,
     /// 存在多条相同 OID 的重复记录（零误删）
@@ -185,12 +191,109 @@ pub(super) enum AtomicStashDropOutcome {
 /// 测试专用钩子：覆盖初次枚举后竞态（`before_lock`）与紧邻 `pre_spawn_check` 前的取消/关仓/物理替换/漂移窗口（`after_prepare_before_commit`）
 #[cfg(test)]
 #[derive(Default)]
-pub(super) struct StashDropTestHooks {
-    pub(super) before_lock: Option<Box<dyn FnOnce() + Send + 'static>>,
-    pub(super) after_prepare_before_commit: Option<Box<dyn FnOnce() + Send + 'static>>,
+pub(crate) struct StashDropTestHooks {
+    pub(crate) before_lock: Option<Box<dyn FnOnce() + Send + 'static>>,
+    pub(crate) after_prepare_before_commit: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
 
-/// 纯只读探测仓库当前 ref 存储后端是否为 `files`（不拒绝 `reftable`，仅用于决定是否追加 `files` 后端原始字节临写前漂移核对）
+/// Stash `git log -g` 只读枚举最大 stdout 内存预算（32 MiB，与撤销栈列表预算对齐，R3-10）
+const MAX_STASH_LOG_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+
+/// `refs/stash` 单文件有界读取上限（64 KiB，R3-10）
+const MAX_STASH_REF_FILE_BYTES: usize = 64 * 1024;
+
+/// `logs/refs/stash` 驻留内存上限（16 MiB，超出时切换为 O(1) 流式 SHA-256 摘要保护正向一致性并降级撤销快照，R3-10）
+const MAX_STASH_LOGS_IN_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+
+/// 有界流式文件快照：限制内存上限的同时完整保留临写前漂移核对能力（R3-10）
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BoundedFileSnapshot {
+    Missing,
+    InMemory(Vec<u8>),
+    OversizedDigest { byte_len: u64, sha256_hex: String },
+}
+
+impl BoundedFileSnapshot {
+    fn into_in_memory_bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Self::InMemory(bytes) => Some(bytes),
+            Self::Missing | Self::OversizedDigest { .. } => None,
+        }
+    }
+}
+
+/// 解析 `git rev-parse --show-ref-format` 标准输出：
+/// 仅对明确的 `files` / `reftable` 返回确定结论；对 Git 2.40–2.44 原样回显 `--show-ref-format`
+/// 或其他未知输出一律返回 `None` 以转入兼容后端探测（R3-17）
+pub(crate) fn parse_show_ref_format_output(stdout: &str) -> Option<bool> {
+    match stdout.trim().to_ascii_lowercase().as_str() {
+        "files" => Some(true),
+        "reftable" => Some(false),
+        _ => None,
+    }
+}
+
+/// 兼容探测仓库当前是否使用 `files` 引用后端（当 `git rev-parse --show-ref-format` 不可用或原样回显时使用，兼容 Git 2.40+，R3-17）：
+/// 检查 `.git/reftable`（含 common_dir 与 git_dir）以及 `config` 中的 `extensions.refStorage` 配置。
+pub(crate) fn detect_files_ref_backend_compat_sync(git_dir: &Path, common_dir: &Path) -> bool {
+    if common_dir.join("reftable").is_dir() || git_dir.join("reftable").is_dir() {
+        return false;
+    }
+    for dir in [common_dir, git_dir] {
+        let cfg_path = dir.join("config");
+        let Ok(BoundedFileSnapshot::InMemory(bytes)) =
+            read_optional_file_bounded_snapshot_sync(&cfg_path, 4 * 1024 * 1024)
+        else {
+            continue;
+        };
+        if config_bytes_declare_non_files_ref_storage(&bytes) {
+            return false;
+        }
+    }
+    true
+}
+
+fn config_bytes_declare_non_files_ref_storage(bytes: &[u8]) -> bool {
+    let mut in_extensions = false;
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line = raw_line
+            .strip_suffix(b"\r")
+            .unwrap_or(raw_line)
+            .trim_ascii();
+        if line.is_empty() || line.starts_with(b"#") || line.starts_with(b";") {
+            continue;
+        }
+        if line.starts_with(b"[") {
+            if let Some(close_idx) = line.iter().position(|&b| b == b']') {
+                let section = line[1..close_idx].trim_ascii();
+                in_extensions = section.eq_ignore_ascii_case(b"extensions");
+            } else {
+                in_extensions = false;
+            }
+            continue;
+        }
+        if !in_extensions {
+            continue;
+        }
+        if let Some(eq_idx) = line.iter().position(|&b| b == b'=') {
+            let key = line[..eq_idx].trim_ascii();
+            if key.eq_ignore_ascii_case(b"refstorage") {
+                let raw_val = &line[eq_idx + 1..];
+                let without_comment = raw_val
+                    .iter()
+                    .position(|&b| b == b'#' || b == b';')
+                    .map_or(raw_val, |idx| &raw_val[..idx]);
+                let val = without_comment.trim_ascii();
+                if !val.is_empty() && !val.eq_ignore_ascii_case(b"files") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 纯只读探测仓库当前 ref 存储后端是否为 `files`（兼容 Git 2.40 原样回显 `--show-ref-format` 且不拒绝 `reftable`，R3-17）
 async fn detect_ref_storage_format_is_files(
     runner: &ProcessRunner,
     ctx: &WriteContext,
@@ -203,9 +306,9 @@ async fn detect_ref_storage_format_is_files(
     ];
     let cmd = build_readonly_aux_git_command(runner, ctx, &args, extra_envs)?;
     let out = runner
-        .run_command(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+        .run_command_with_stdout_limit(cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT), 4096)
         .await?;
-    if out.cancelled {
+    if out.output.cancelled {
         return Err(AppError::cancelled(
             Some(ctx.operation_id.clone()),
             "检测仓库引用存储格式已取消",
@@ -213,24 +316,71 @@ async fn detect_ref_storage_format_is_files(
             None,
         ));
     }
-    if out.success {
-        let fmt = out.stdout_lossy().trim().to_ascii_lowercase();
-        return Ok(fmt == "files");
+    if out.output.success && !out.stdout_limit_reached {
+        if let Some(is_files) = parse_show_ref_format_output(&out.output.stdout_lossy()) {
+            return Ok(is_files);
+        }
     }
-    let reftable_dir = ctx.common_dir.join("reftable");
-    Ok(fs::symlink_metadata(&reftable_dir).is_err())
+    let gd = ctx.git_dir.clone();
+    let cd = ctx.common_dir.clone();
+    tokio::task::spawn_blocking(move || detect_files_ref_backend_compat_sync(&gd, &cd))
+        .await
+        .map_err(|err| AppError::internal_error(format!("兼容探测引用存储后端任务失败: {err}")))
 }
 
-/// 纯只读读取可选文件的原始字节（不存在时返回 `Ok(None)`）
-fn read_optional_file_bytes_sync(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(AppError::io_error(format!(
-            "读取 Stash 引用状态文件 '{}' 失败: {err}",
-            sanitize_hook_diagnostic(&path.to_string_lossy())
-        ))),
+/// 以严格有界内存流式读取可选文件：体积 `<= max_in_memory_bytes` 时返回 `InMemory(bytes)`，
+/// 超出上限时立即释放缓冲区并以 O(1) 内存流式计算 SHA-256 返回 `OversizedDigest`，杜绝无界 `fs::read`（R3-10）
+fn read_optional_file_bounded_snapshot_sync(
+    path: &Path,
+    max_in_memory_bytes: usize,
+) -> Result<BoundedFileSnapshot, AppError> {
+    use std::io::Read;
+
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BoundedFileSnapshot::Missing),
+        Err(err) => {
+            return Err(AppError::io_error(format!(
+                "读取 Stash 引用状态文件 '{}' 失败: {err}",
+                sanitize_hook_diagnostic(&path.to_string_lossy())
+            )));
+        }
+    };
+    let mut in_memory: Option<Vec<u8>> = Some(Vec::new());
+    let mut hasher = reader::Sha256::new();
+    let mut total_len = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                hasher.update(chunk);
+                total_len = total_len.saturating_add(n as u64);
+                if let Some(ref mut vec) = in_memory {
+                    if vec.len().saturating_add(n) <= max_in_memory_bytes {
+                        vec.extend_from_slice(chunk);
+                    } else {
+                        in_memory = None;
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(AppError::io_error(format!(
+                    "流式读取 Stash 引用状态文件 '{}' 失败: {err}",
+                    sanitize_hook_diagnostic(&path.to_string_lossy())
+                )));
+            }
+        }
     }
+    Ok(match in_memory {
+        Some(bytes) => BoundedFileSnapshot::InMemory(bytes),
+        None => BoundedFileSnapshot::OversizedDigest {
+            byte_len: total_len,
+            sha256_hex: hasher.finalize_hex(),
+        },
+    })
 }
 
 /// 同步只读检查 Stash 删除相关的外部锁文件是否存在（绝不删除外部锁），命中时返回脱敏后的锁路径
@@ -293,15 +443,20 @@ pub(super) async fn enumerate_stash_reflog_in_write_lock(
         OsString::from("log"),
         OsString::from("-g"),
         OsString::from("--no-show-signature"),
-        OsString::from("--format=tformat:%H%x00%gd%x00%P%x00"),
+        OsString::from("--format=tformat:%H%x00%gd%x00%P%x00%gs%x00%s%x00"),
         OsString::from("refs/stash"),
         OsString::from("--"),
     ];
     let log_cmd = build_readonly_aux_git_command(runner, ctx, &log_args, extra_envs)?;
-    let log_out = runner
-        .run_command(log_cmd, ctx.cancel.as_ref(), Some(AUX_GIT_TIMEOUT))
+    let bounded_log = runner
+        .run_command_with_stdout_limit(
+            log_cmd,
+            ctx.cancel.as_ref(),
+            Some(AUX_GIT_TIMEOUT),
+            MAX_STASH_LOG_STDOUT_BYTES,
+        )
         .await?;
-    if log_out.cancelled {
+    if bounded_log.output.cancelled {
         return Err(AppError::cancelled(
             Some(ctx.operation_id.clone()),
             "枚举 Stash reflog 已取消",
@@ -309,6 +464,16 @@ pub(super) async fn enumerate_stash_reflog_in_write_lock(
             None,
         ));
     }
+    if bounded_log.stdout_limit_reached {
+        return Err(AppError::invalid_input(format!(
+            "Stash reflog 输出超过内存预算上限（{MAX_STASH_LOG_STDOUT_BYTES} 字节），已拒绝无界读取"
+        ))
+        .with_sanitized_details(serde_json::json!({
+            "reason": "stash_reflog_stdout_limit_exceeded",
+            "maxStdoutBytes": MAX_STASH_LOG_STDOUT_BYTES,
+        })));
+    }
+    let log_out = bounded_log.output;
     if !log_out.success {
         return Err(classify_git_write_error_with_common_dir(
             &log_out,
@@ -327,11 +492,13 @@ pub(super) async fn enumerate_stash_reflog_in_write_lock(
         parts.pop();
     }
     let mut entries = Vec::new();
-    let (triples, _remainder) = parts.as_chunks::<3>();
-    for (idx, chunk) in triples.iter().enumerate() {
+    let (quints, _remainder) = parts.as_chunks::<5>();
+    for (idx, chunk) in quints.iter().enumerate() {
         let oid = String::from_utf8_lossy(chunk[0]).trim().to_ascii_lowercase();
         let raw_sel = String::from_utf8_lossy(chunk[1]);
         let parents_raw = String::from_utf8_lossy(chunk[2]);
+        let reflog_msg = String::from_utf8_lossy(chunk[3]).trim().to_string();
+        let subject_msg = String::from_utf8_lossy(chunk[4]).trim().to_string();
         let base_commit_oid = parents_raw
             .split_ascii_whitespace()
             .next()
@@ -340,10 +507,18 @@ pub(super) async fn enumerate_stash_reflog_in_write_lock(
         let fallback = u32::try_from(idx).unwrap_or(u32::MAX);
         let (_parsed_idx, ref_name) = reader::parse_stash_reflog_selector(&raw_sel, fallback);
         if is_valid_hex_oid(&oid) {
+            let message = if !reflog_msg.is_empty() {
+                reflog_msg
+            } else if !subject_msg.is_empty() {
+                subject_msg
+            } else {
+                format!("Restored stash {}", &oid[..oid.len().min(8)])
+            };
             entries.push(LiveStashRefEntry {
                 stash_oid: oid,
                 ref_name,
                 base_commit_oid,
+                message,
             });
         }
     }
@@ -435,15 +610,21 @@ pub(super) async fn probe_stash_oid_preserved_readonly(
     let Ok(log_cmd) = build_readonly_aux_git_command(runner, ctx, &log_args, extra_envs) else {
         return (false, true);
     };
-    let Ok(log_out) = runner
-        .run_command(log_cmd, None, Some(AUX_GIT_TIMEOUT))
+    let Ok(bounded_log) = runner
+        .run_command_with_stdout_limit(
+            log_cmd,
+            None,
+            Some(AUX_GIT_TIMEOUT),
+            MAX_STASH_LOG_STDOUT_BYTES,
+        )
         .await
     else {
         return (false, true);
     };
-    if !log_out.success {
+    if bounded_log.stdout_limit_reached || !bounded_log.output.success {
         return (false, true);
     }
+    let log_out = bounded_log.output;
     let still_exists = log_out
         .stdout_lossy()
         .lines()
@@ -454,6 +635,7 @@ pub(super) async fn probe_stash_oid_preserved_readonly(
 /// 在已枚举的 Stash 列表中定位唯一 `expected_oid_lower` 条目
 enum UniqueStashLocate {
     Unique {
+        entry_index: usize,
         total_count: usize,
         ref_name: String,
     },
@@ -468,19 +650,21 @@ fn locate_unique_stash_in_entries(
     entries: &[LiveStashRefEntry],
     expected_oid_lower: &str,
 ) -> UniqueStashLocate {
-    let matches: Vec<&LiveStashRefEntry> = entries
+    let matches: Vec<(usize, &LiveStashRefEntry)> = entries
         .iter()
-        .filter(|item| item.stash_oid == expected_oid_lower)
+        .enumerate()
+        .filter(|(_, item)| item.stash_oid == expected_oid_lower)
         .collect();
     match matches.len() {
         0 => UniqueStashLocate::NotFound,
         1 => UniqueStashLocate::Unique {
+            entry_index: matches[0].0,
             total_count: entries.len(),
-            ref_name: matches[0].ref_name.clone(),
+            ref_name: matches[0].1.ref_name.clone(),
         },
         dup_count => UniqueStashLocate::Duplicate {
             count: dup_count,
-            matching_refs: matches.iter().map(|m| m.ref_name.clone()).collect(),
+            matching_refs: matches.iter().map(|(_, m)| m.ref_name.clone()).collect(),
         },
     }
 }
@@ -541,6 +725,11 @@ pub(super) async fn atomic_drop_stash_by_oid_in_write_lock(
 
     let ref_file = ctx.common_dir.join("refs").join("stash");
     let logs_file = ctx.common_dir.join("logs").join("refs").join("stash");
+    let max_logs_in_memory = handle
+        .undo_stack()
+        .config()
+        .max_entry_total_bytes
+        .min(MAX_STASH_LOGS_IN_MEMORY_BYTES);
 
     for attempt in 0..2usize {
         check_cancelled(
@@ -550,15 +739,15 @@ pub(super) async fn atomic_drop_stash_by_oid_in_write_lock(
         )?;
         verify_handle_live_identity_sync(handle, ctx)?;
 
-        // W3A-R4-P0-04：`files` 后端必须**先**采集 `refs/stash` 与 `logs/refs/stash` 原始字节快照，
-        // 再执行 reflog 枚举并复核快照未被篡改，彻底封死“枚举后、采快照前”并发插入导致旧序号误删的窗口！
-        type StashFilesSnapshot = (Option<Vec<u8>>, Option<Vec<u8>>);
+        // W3A-R4-P0-04 & R3-10：`files` 后端必须**先**以严格有界流式方式采集 `refs/stash` 与 `logs/refs/stash` 快照，
+        // 超限时自动降级为 O(1) 内存 SHA-256 摘要（保留正向漂移一致性保护，同时绝不无界读入内存）
+        type StashFilesSnapshot = (BoundedFileSnapshot, BoundedFileSnapshot);
         let files_snapshot: Option<StashFilesSnapshot> = if is_files_backend {
             let ref_p = ref_file.clone();
             let logs_p = logs_file.clone();
             let snap = tokio::task::spawn_blocking(move || {
-                let r = read_optional_file_bytes_sync(&ref_p)?;
-                let l = read_optional_file_bytes_sync(&logs_p)?;
+                let r = read_optional_file_bounded_snapshot_sync(&ref_p, MAX_STASH_REF_FILE_BYTES)?;
+                let l = read_optional_file_bounded_snapshot_sync(&logs_p, max_logs_in_memory)?;
                 Ok::<StashFilesSnapshot, AppError>((r, l))
             })
             .await
@@ -578,8 +767,8 @@ pub(super) async fn atomic_drop_stash_by_oid_in_write_lock(
             let ref_p = ref_file.clone();
             let logs_p = logs_file.clone();
             let (live_ref, live_logs) = tokio::task::spawn_blocking(move || {
-                let r = read_optional_file_bytes_sync(&ref_p)?;
-                let l = read_optional_file_bytes_sync(&logs_p)?;
+                let r = read_optional_file_bounded_snapshot_sync(&ref_p, MAX_STASH_REF_FILE_BYTES)?;
+                let l = read_optional_file_bounded_snapshot_sync(&logs_p, max_logs_in_memory)?;
                 Ok::<StashFilesSnapshot, AppError>((r, l))
             })
             .await
@@ -599,12 +788,13 @@ pub(super) async fn atomic_drop_stash_by_oid_in_write_lock(
             }
         }
 
-        let (total_count, matched_ref_name) =
+        let (dropped_index, total_count, matched_ref_name) =
             match locate_unique_stash_in_entries(&live_entries, expected_oid_lower) {
                 UniqueStashLocate::Unique {
+                    entry_index,
                     total_count,
                     ref_name,
-                } => (total_count, ref_name),
+                } => (entry_index, total_count, ref_name),
                 UniqueStashLocate::NotFound => return Ok(AtomicStashDropOutcome::NotFound),
                 UniqueStashLocate::Duplicate {
                     count,
@@ -702,8 +892,14 @@ pub(super) async fn atomic_drop_stash_by_oid_in_write_lock(
                         return Err(err);
                     }
                     if let Some((ref exp_ref, ref exp_logs)) = files_snapshot {
-                        let live_ref = read_optional_file_bytes_sync(&ref_file)?;
-                        let live_logs = read_optional_file_bytes_sync(&logs_file)?;
+                        let live_ref = read_optional_file_bounded_snapshot_sync(
+                            &ref_file,
+                            MAX_STASH_REF_FILE_BYTES,
+                        )?;
+                        let live_logs = read_optional_file_bounded_snapshot_sync(
+                            &logs_file,
+                            max_logs_in_memory,
+                        )?;
                         if &live_ref != exp_ref || &live_logs != exp_logs {
                             ref_drifted_before_spawn.store(true, Ordering::Release);
                             return Err(AppError::stale_state(
@@ -811,7 +1007,14 @@ pub(super) async fn atomic_drop_stash_by_oid_in_write_lock(
         }
 
         if output.success {
-            return Ok(AtomicStashDropOutcome::Dropped);
+            let pre_logs_bytes =
+                files_snapshot.and_then(|(_, logs)| logs.into_in_memory_bytes());
+            return Ok(AtomicStashDropOutcome::Dropped {
+                pre_entries: live_entries,
+                dropped_index,
+                is_files_backend,
+                pre_logs_bytes,
+            });
         }
 
         let raw_stderr = output.stderr_lossy();

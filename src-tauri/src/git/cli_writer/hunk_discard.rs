@@ -1367,7 +1367,38 @@ fn ensure_safe_parent_dirs_for_recreate(
     Ok((cur, CreatedAncestorDirsGuard::new(created_dirs)))
 }
 
-/// 统一写入隔离副本结果流至同目录私有临时文件（底层支持真实部分写入故障注入，统一经过生产错误映射，P0-R5-02 / P2-R6-01）
+/// 流式将已打开源文件分块写入目标流，同时计算精确写入字节长度与 SHA-256（O(1) 内存，供 Hunk Discard 发布前直接确定写后指纹，R2-08）
+fn copy_stream_cancellable_hashed<W: Write>(
+    src: &mut fs::File,
+    dst: &mut W,
+    cancel: Option<&CancellationToken>,
+    label: &str,
+) -> std::io::Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HUNK_DISCARD_STREAM_CHUNK];
+    let mut total = 0u64;
+    loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(std::io::Error::new(
+                ErrorKind::Interrupted,
+                format!("流式写入 '{label}' 已取消"),
+            ));
+        }
+        match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                dst.write_all(&buf[..n])?;
+                total = total.saturating_add(n as u64);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((total, hasher.finalize_hex()))
+}
+
+/// 统一写入隔离副本结果流至同目录私有临时文件，并返回实际写入内容的精确 `(byte_len, sha256_hex)`（P0-R5-02 / P2-R6-01 / R2-08）
 fn copy_result_into_temp_file(
     sandbox_result_path: &Path,
     tmp_file: &mut fs::File,
@@ -1375,7 +1406,7 @@ fn copy_result_into_temp_file(
     cancel: Option<&CancellationToken>,
     op_id: &str,
     target_disp: &str,
-) -> Result<(), AppError> {
+) -> Result<(u64, String), AppError> {
     let mut result_file = fs::File::open(sandbox_result_path).map_err(|err| {
         AppError::io_error(format!(
             "打开隔离副本补丁结果失败（原工作区文件 '{target_disp}' 与未选内容已完整保留）: {err}"
@@ -1388,9 +1419,9 @@ fn copy_result_into_temp_file(
                 remaining_quota: injector.fail_after_bytes,
                 make_error: Some(injector.make_error),
             };
-            copy_stream_cancellable(&mut result_file, &mut fault_writer, None, cancel, target_disp)
+            copy_stream_cancellable_hashed(&mut result_file, &mut fault_writer, cancel, target_disp)
         }
-        None => copy_stream_cancellable(&mut result_file, tmp_file, None, cancel, target_disp),
+        None => copy_stream_cancellable_hashed(&mut result_file, tmp_file, cancel, target_disp),
     };
     copy_res.map_err(|err| {
         if err.kind() == ErrorKind::Interrupted
@@ -1407,16 +1438,14 @@ fn copy_result_into_temp_file(
                 "写入局部撤销临时文件失败（可能磁盘空间或配额不足；原工作区文件 '{target_disp}' 与未选内容已完整保留）: {err}"
             ))
         }
-    })?;
-    Ok(())
+    })
 }
 
-/// 在隔离副本上执行常规已跟踪文本文件的单 Hunk 反向补丁、校验未选字节保真并同目录原子替换原工作区文件
-/// （完整保留原文件权限、macOS 文件级 ACL 与 xattr/资源分支，写盘失败或未选字节被改写时原文件毫发无损，
-/// P0-R5-02 / P0-R6-01 / P0-R6-02 / P1-R6-05 / P1-R6-06 / P1-R6-08）
+/// 在隔离副本上执行常规已跟踪文本文件的单 Hunk 反向补丁、校验未选字节保真并同目录原子替换原工作区文件，
+/// 直接返回原子发布内容的确定写后指纹（绝不在发布后重读磁盘，R2-08）
 pub(super) async fn execute_isolated_hunk_discard(
     params: IsolatedHunkDiscardParams<'_>,
-) -> Result<(), AppError> {
+) -> Result<crate::undo_stack::types::CapturedWorktreeEntryFingerprint, AppError> {
     let ctx = params.ctx;
     let rel_path = params.rel_path;
     let target_full_path = ctx.worktree_root.join(rel_path);
@@ -1720,7 +1749,8 @@ pub(super) async fn execute_isolated_hunk_discard(
     let inject_publish_io_error = params.inject_publish_io_error;
     let after_temp_prepared_hook = params.after_temp_prepared_hook;
 
-    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+    let published_fp = tokio::task::spawn_blocking(
+        move || -> Result<crate::undo_stack::types::CapturedWorktreeEntryFingerprint, AppError> {
         let pinned_parent = platform::open_pinned_directory_nofollow(&parent_for_pub).map_err(
             |err| {
                 AppError::io_error(format!(
@@ -1756,7 +1786,7 @@ pub(super) async fn execute_isolated_hunk_discard(
             HunkDiscardTempGuard::new(&pinned_parent, tmp_name.clone(), tmp_identity, tmp_file);
 
         // 流式写入隔离副本生成的补丁结果字节到同目录临时文件
-        copy_result_into_temp_file(
+        let (published_len, published_sha) = copy_result_into_temp_file(
             &sandbox_result_path,
             tmp_guard.file_mut(),
             inject_publish_io_error,
@@ -1792,6 +1822,24 @@ pub(super) async fn execute_isolated_hunk_discard(
                 ))
             },
         )?;
+
+        // R2-08：原子发布前直接基于已校验并落盘的私有临时文件句柄构造确定写后指纹，彻底封闭发布后外部保存被吸收窗口
+        let published_permissions_mode = platform::permissions_mode_fingerprint(
+            &tmp_guard
+                .file_mut()
+                .metadata()
+                .map_err(|err| {
+                    AppError::io_error(format!(
+                        "读回局部撤销临时文件 '{target_disp}' 权限失败: {err}"
+                    ))
+                })?
+                .permissions(),
+        );
+        let published_xattrs_digest =
+            crate::git::reader::compute_xattrs_digest_from_list(&orig_xattrs);
+        let published_acl_sha256 = orig_acl
+            .as_deref()
+            .map(crate::undo_stack::fs_safe::sha256_bytes_hex);
 
         tmp_guard.file_mut().sync_all().map_err(|err| {
             AppError::io_error(format!(
@@ -1976,18 +2024,27 @@ pub(super) async fn execute_isolated_hunk_discard(
             })?;
 
         drop(sandbox_dir);
-        Ok(())
+        Ok(
+            crate::undo_stack::types::CapturedWorktreeEntryFingerprint::RegularFile {
+                byte_len: published_len,
+                content_sha256: published_sha,
+                permissions_mode: published_permissions_mode,
+                xattrs_digest: published_xattrs_digest,
+                acl_sha256: published_acl_sha256,
+            },
+        )
     })
     .await
     .map_err(|err| AppError::internal_error(format!("等待局部撤销安全发布任务失败: {err}")))??;
 
-    Ok(())
+    Ok(published_fp)
 }
 
-/// 在隔离副本上执行已删除文本文件（新侧 `/dev/null`、当前仍 `Missing`）的反向创建，并以禁止覆盖模式原子发布（P1-R6-03 / P1-R7-03 / P2-R7-04）
+/// 在隔离副本上执行已删除文本文件（新侧 `/dev/null`、当前仍 `Missing`）的反向创建，并以禁止覆盖模式原子发布，
+/// 直接返回原子发布内容的确定写后指纹（绝不在发布后重读磁盘，P1-R6-03 / P1-R7-03 / P2-R7-04 / R2-08）
 pub(super) async fn execute_isolated_hunk_discard_recreate(
     params: IsolatedHunkDiscardRecreateParams<'_>,
-) -> Result<(), AppError> {
+) -> Result<crate::undo_stack::types::CapturedWorktreeEntryFingerprint, AppError> {
     let ctx = params.ctx;
     let rel_path = params.rel_path;
     let target_full_path = ctx.worktree_root.join(rel_path);
@@ -2110,11 +2167,12 @@ pub(super) async fn execute_isolated_hunk_discard_recreate(
     let inject_publish_io_error = params.inject_publish_io_error;
     let after_temp_prepared_hook = params.after_temp_prepared_hook;
 
-    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+    let published_fp = tokio::task::spawn_blocking(
+        move || -> Result<crate::undo_stack::types::CapturedWorktreeEntryFingerprint, AppError> {
         let (target_parent_dir, mut dirs_guard) =
             ensure_safe_parent_dirs_for_recreate(&wt_for_pub, &rel_for_pub, &target_disp)?;
 
-        let publish_res: Result<(), AppError> = (|| {
+        let publish_res: Result<crate::undo_stack::types::CapturedWorktreeEntryFingerprint, AppError> = (|| {
             let pinned_parent =
                 platform::open_pinned_directory_nofollow(&target_parent_dir).map_err(|err| {
                     AppError::io_error(format!(
@@ -2151,7 +2209,7 @@ pub(super) async fn execute_isolated_hunk_discard_recreate(
                 tmp_file,
             );
 
-            copy_result_into_temp_file(
+            let (published_len, published_sha) = copy_result_into_temp_file(
                 &sandbox_result_path,
                 tmp_guard.file_mut(),
                 inject_publish_io_error,
@@ -2168,6 +2226,35 @@ pub(super) async fn execute_isolated_hunk_discard_recreate(
                         "设置反向创建临时文件 '{target_disp}' 权限失败: {err}"
                     ))
                 })?;
+
+            let published_permissions_mode = platform::permissions_mode_fingerprint(
+                &tmp_guard
+                    .file_mut()
+                    .metadata()
+                    .map_err(|err| {
+                        AppError::io_error(format!(
+                            "读回反向创建临时文件 '{target_disp}' 权限失败: {err}"
+                        ))
+                    })?
+                    .permissions(),
+            );
+            let published_xattrs = platform::read_file_xattrs(tmp_guard.file_mut()).map_err(
+                |err| {
+                    AppError::io_error(format!(
+                        "读回反向创建临时文件 '{target_disp}' 扩展属性失败: {err}"
+                    ))
+                },
+            )?;
+            let published_xattrs_digest =
+                crate::git::reader::compute_xattrs_digest_from_list(&published_xattrs);
+            let published_acl_sha256 = platform::read_file_acl(tmp_guard.file_mut())
+                .map_err(|err| {
+                    AppError::io_error(format!(
+                        "读回反向创建临时文件 '{target_disp}' ACL 失败: {err}"
+                    ))
+                })?
+                .as_deref()
+                .map(crate::undo_stack::fs_safe::sha256_bytes_hex);
 
             tmp_guard.file_mut().sync_all().map_err(|err| {
                 AppError::io_error(format!(
@@ -2223,14 +2310,22 @@ pub(super) async fn execute_isolated_hunk_discard_recreate(
                         ))
                     }
                 })?;
-            Ok(())
+            Ok(
+                crate::undo_stack::types::CapturedWorktreeEntryFingerprint::RegularFile {
+                    byte_len: published_len,
+                    content_sha256: published_sha,
+                    permissions_mode: published_permissions_mode,
+                    xattrs_digest: published_xattrs_digest,
+                    acl_sha256: published_acl_sha256,
+                },
+            )
         })();
 
         match publish_res {
-            Ok(()) => {
+            Ok(fp) => {
                 dirs_guard.disarm();
                 drop(sandbox_dir);
-                Ok(())
+                Ok(fp)
             }
             Err(err) => {
                 // 此时闭包内 `tmp_guard` 和 `pinned_parent` 已释放且临时文件已清理，逆序尝试安全清理本次新建的空目录并附带残留诊断
@@ -2243,5 +2338,5 @@ pub(super) async fn execute_isolated_hunk_discard_recreate(
     .await
     .map_err(|err| AppError::internal_error(format!("等待反向创建安全发布任务失败: {err}")))??;
 
-    Ok(())
+    Ok(published_fp)
 }
