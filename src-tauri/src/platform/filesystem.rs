@@ -47,6 +47,15 @@ impl PinnedDirectoryHandle {
         self.inner.path()
     }
 
+    /// 通过已钉住目录句柄安全设置目录权限并读回核验，彻底杜绝经已替换符号链接修改仓库外目录权限（R2-07）
+    pub fn set_permissions_verified(
+        &self,
+        perms: &std::fs::Permissions,
+        expected_mode: u32,
+    ) -> std::io::Result<()> {
+        self.inner.set_permissions_verified(perms, expected_mode)
+    }
+
     fn validate_child_name_for_target(name: &str, target: PlatformTarget) -> std::io::Result<()> {
         let forbids_backslash = target == PlatformTarget::Windows;
         if name.is_empty()
@@ -723,6 +732,20 @@ pub fn is_executable_file(path: &std::path::Path) -> bool {
 /// 按 Git 规范依据已打开常规文件的元数据判定是否应写入 `100755` 可执行模式（POSIX 检查所有者执行位 `0o100`，Windows 恒为 `false`，P1-R3-07）
 pub fn is_git_executable_mode(meta: &std::fs::Metadata) -> bool {
     os_adapter::is_git_executable_mode(meta)
+}
+
+/// 返回标准 `Permissions` 的跨平台确定性权限指纹（POSIX 返回 `mode & 0o7777`，Windows 返回只读位标记）
+pub fn permissions_mode_fingerprint(perms: &std::fs::Permissions) -> u32 {
+    os_adapter::permissions_mode_fingerprint(perms)
+}
+
+/// 跨平台创建符号链接（POSIX 调用 `symlink`，Windows 按目标类型调用 `symlink_dir` / `symlink_file`）
+pub fn create_symlink_entry(
+    target: &std::path::Path,
+    link: &std::path::Path,
+    target_is_dir: bool,
+) -> std::io::Result<()> {
+    os_adapter::create_symlink_entry(target, link, target_is_dir)
 }
 
 /// 基于已打开常规文件句柄读取需要跨替换保留的扩展属性与资源分支（macOS 含 `com.apple.ResourceFork`，Linux 含 `user.*`，Windows 含 NTFS 命名数据流 ADS，P0-R4-02 / P0-R7-02）

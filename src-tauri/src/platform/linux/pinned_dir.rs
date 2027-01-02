@@ -23,6 +23,27 @@ impl OsPinnedDirectory {
         &self.path
     }
 
+    /// 直接对已钉住的目录内核描述符执行 `fchmod` 并 `fstat` 核验权限，绝不按路径重新解析或跟随符号链接（R2-07）
+    pub(crate) fn set_permissions_verified(
+        &self,
+        perms: &std::fs::Permissions,
+        expected_mode: u32,
+    ) -> std::io::Result<()> {
+        self.dir_file.set_permissions(perms.clone())?;
+        let meta = self.dir_file.metadata()?;
+        let actual_mode = super::filesystem::permissions_mode_fingerprint(&meta.permissions());
+        if actual_mode != expected_mode {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "已钉住目录权限读回校验不一致（预期 {:04o}，实际 {:04o}）",
+                    expected_mode, actual_mode
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn inspect_child_entry_nofollow(
         &self,
         name: &str,

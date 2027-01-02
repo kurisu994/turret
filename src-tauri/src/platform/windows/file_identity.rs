@@ -137,6 +137,19 @@ pub(crate) fn create_file_symlink_for_test(
     std::os::windows::fs::symlink_file(target, link)
 }
 
+/// 在 Windows 创建指向文件或目录的符号链接（按原目标是否为目录选择对应 Win32 符号链接类型）
+pub(crate) fn create_symlink_entry(
+    target: &std::path::Path,
+    link: &std::path::Path,
+    target_is_dir: bool,
+) -> std::io::Result<()> {
+    if target_is_dir {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) fn create_dir_reparse_or_symlink_for_test(
     target_dir: &std::path::Path,

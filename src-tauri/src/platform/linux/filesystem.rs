@@ -430,6 +430,21 @@ pub(crate) fn is_git_executable_mode(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_file() && (meta.mode() & 0o100) != 0
 }
 
+/// 返回文件或目录权限的确定性模式指纹（POSIX 为低 12 位八进制权限 `0o7777`）
+pub(crate) fn permissions_mode_fingerprint(perms: &std::fs::Permissions) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    perms.mode() & 0o7777
+}
+
+/// 在当前平台创建指向指定目标的符号链接（不验证目标存在性，支持悬空链接）
+pub(crate) fn create_symlink_entry(
+    target: &std::path::Path,
+    link: &std::path::Path,
+    _target_is_dir: bool,
+) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
 pub(crate) fn split_os_path_bytes(bytes: &[u8]) -> Vec<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     bytes

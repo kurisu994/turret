@@ -163,6 +163,11 @@ pub(crate) fn is_git_executable_mode(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// 返回文件或目录权限的确定性模式指纹（Windows 依据只读位编码：`1` 为只读，`0` 为可写）
+pub(crate) fn permissions_mode_fingerprint(perms: &std::fs::Permissions) -> u32 {
+    u32::from(perms.readonly())
+}
+
 /// 枚举并读取已打开 Windows 常规文件句柄上的全部非默认 NTFS 命名数据流（ADS，不含主数据流 `::$DATA`），
 /// 查询失败一律 fail-closed（仅在返回 `ERROR_HANDLE_EOF`/`ERROR_INVALID_FUNCTION`/`ERROR_NOT_SUPPORTED`，
 /// 或返回 `ERROR_INVALID_PARAMETER (87)` 且已打开句柄所在卷经 `GetVolumeInformationByHandleW` 明确确认不支持 `FILE_NAMED_STREAMS` 时视为空，P0-R7-02 / P1-R8-08）

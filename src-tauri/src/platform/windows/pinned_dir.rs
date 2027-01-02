@@ -142,6 +142,35 @@ impl OsPinnedDirectory {
         &self.path
     }
 
+    /// 核验内核目录句柄路径与身份未漂移且非重解析点后设置目录权限并读回核验（R2-07）
+    pub(crate) fn set_permissions_verified(
+        &self,
+        perms: &std::fs::Permissions,
+        expected_mode: u32,
+    ) -> std::io::Result<()> {
+        self.verify_pinned_handle_unchanged()?;
+        if is_symlink_or_reparse_point(&self.path)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "目标目录已被替换为符号链接或重解析点，已拒绝设置权限",
+            ));
+        }
+        std::fs::set_permissions(&self.path, perms.clone())?;
+        self.verify_pinned_handle_unchanged()?;
+        let meta = std::fs::symlink_metadata(&self.path)?;
+        let actual_mode = super::filesystem::permissions_mode_fingerprint(&meta.permissions());
+        if actual_mode != expected_mode {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "已钉住目录权限读回校验不一致（预期 {:04o}，实际 {:04o}）",
+                    expected_mode, actual_mode
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn verify_pinned_handle_unchanged(&self) -> std::io::Result<()> {
         let live_final = query_final_path_by_handle(self.handle.raw())?;
         if live_final != self.final_path_wide {
