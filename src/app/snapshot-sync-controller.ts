@@ -35,11 +35,21 @@ export interface SnapshotSyncControllerDeps {
   setLastAppliedRepoMeta: (meta: AppliedRepoMeta | null) => void;
   cancelVerticalDrag: () => void;
   resetRefsForRepoSwitch: () => void;
+  resetRemotesTagsForRepoSwitch?: () => void;
+  loadRemotesForActiveRepo?: (
+    repoId: string,
+    expectedGen: number,
+  ) => Promise<unknown>;
+  loadTagsForActiveRepo?: (
+    repoId: string,
+    expectedGen: number,
+  ) => Promise<unknown>;
   bumpHistoryRefreshSeq: () => void;
   bumpStashRefreshSeq?: () => void;
   setHistoryRefName: (ref: string | null) => void;
   setSelectedCommitOid: (oid: string | null) => void;
   resetBranchCreateDialogState: () => void;
+  resetWave4Dialogs?: () => void;
   setBranchOpDialog: (dialog: null) => void;
   getActiveView: () => ShellActiveView;
   setActiveView?: (view: ShellActiveView) => void;
@@ -69,6 +79,9 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
     switchedRepo: boolean,
     options?: {
       skipRefsReload?: boolean;
+      skipRemotesReload?: boolean;
+      skipTagsReload?: boolean;
+      skipMetadataReload?: boolean;
       refreshFailed?: boolean;
     },
   ): void {
@@ -110,6 +123,11 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
 
     if (switchedRepo) {
       deps.cancelVerticalDrag();
+      // W4B-R1-P1-05：切入曾处于未核实远端/Prune 状态的仓库时，为新会话立即重建双确认恢复锁
+      deps.repoOperationState.rehydratePersistentRecoveryForSession?.(
+        nextSnap.repoId,
+        repoStore.selectionGeneration,
+      );
       // C-R1-P1-09：切仓后按新活跃仓库同步忙碌态，旧仓在途同步/分支操作绝不阻塞新仓
       deps.repoOperationState.syncRepoStoreBusyForActiveRepo();
       draftStore.resetForRepoSwitch(
@@ -120,13 +138,15 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
       draftStore.syncRepoMetadata(nextSnap);
       actionsStore.setChecked('repo.amend_toggle', draftStore.amend);
 
-      // 切换仓库时彻底清空旧仓历史列表、选中提交详情、引用缓存与分支对话框瞬态，杜绝跨仓误操作
+      // 切换仓库时彻底清空旧仓历史列表、选中提交详情、引用缓存、远端/标签缓存与分支对话框瞬态，杜绝跨仓误操作
       deps.resetRefsForRepoSwitch();
+      deps.resetRemotesTagsForRepoSwitch?.();
       deps.setHistoryRefName(null);
       deps.setSelectedCommitOid(null);
       deps.bumpHistoryRefreshSeq();
       deps.bumpStashRefreshSeq?.();
       deps.resetBranchCreateDialogState();
+      deps.resetWave4Dialogs?.();
       deps.setBranchOpDialog(null);
       if (deps.getActiveView() === 'bookmarks') {
         deps.setActiveView?.('working_copy');
@@ -146,6 +166,20 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
         void deps.loadRefsForActiveRepo(nextSnap.repoId, repoStore.selectionGeneration, {
           invalidateHistoryOnRefChange: false,
         });
+      }
+      if (options?.skipMetadataReload !== true) {
+        if (options?.skipRemotesReload !== true) {
+          void deps.loadRemotesForActiveRepo?.(
+            nextSnap.repoId,
+            repoStore.selectionGeneration,
+          );
+        }
+        if (options?.skipTagsReload !== true) {
+          void deps.loadTagsForActiveRepo?.(
+            nextSnap.repoId,
+            repoStore.selectionGeneration,
+          );
+        }
       }
       void deps.loadAndRestoreRepoLayout(nextSnap.repoId, repoStore.selectionGeneration);
     } else {
@@ -179,6 +213,26 @@ export function createSnapshotSyncController(deps: SnapshotSyncControllerDeps) {
           void deps.loadRefsForActiveRepo(nextSnap.repoId, repoStore.selectionGeneration, {
             invalidateHistoryOnRefChange: true,
           });
+        }
+      }
+
+      // W4B-R1-P1-04：独立元数据（Remotes / Tags）刷新与引用树复用解耦；
+      // 只要同仓快照有效落库且非 refreshFailed，无论 skipRefsReload 或同版本手动刷新，均按需刷新 Remotes 与 Tags
+      if (
+        options?.refreshFailed !== true &&
+        options?.skipMetadataReload !== true
+      ) {
+        if (options?.skipRemotesReload !== true) {
+          void deps.loadRemotesForActiveRepo?.(
+            nextSnap.repoId,
+            repoStore.selectionGeneration,
+          );
+        }
+        if (options?.skipTagsReload !== true) {
+          void deps.loadTagsForActiveRepo?.(
+            nextSnap.repoId,
+            repoStore.selectionGeneration,
+          );
         }
       }
     }

@@ -85,6 +85,7 @@ type RescanSnapshotWithStatusFn = (
   repoId: string,
   options?: {
     skipRefsReload?: boolean;
+    skipMetadataReload?: boolean;
     initiatedRefreshAttemptSeq?: number;
     autoCompensating?: boolean;
     /** 标记为用户显式发起的恢复/手动刷新（与工具栏 handleRefreshRepo 共享刷新尝试取代语义，W3B-R1-P1-05） */
@@ -118,6 +119,9 @@ export interface TransactionalRepoApplyParams {
   initiatedRefreshAttemptSeq?: number;
   /** 本次核验 Fetch 实际请求的远端别名（仅用于与强推恢复锁绑定的原强推目标远端比对，W3B-R1-P1-05） */
   verifiedRemoteName?: string | null;
+  /** 可选：调用方已自行同步远端/标签元数据时跳过重复拉取（W4B-R1-P1-04） */
+  skipRemotesReload?: boolean;
+  skipTagsReload?: boolean;
 }
 
 /** 仓库快照控制器显式依赖 */
@@ -130,8 +134,26 @@ export interface RepoSnapshotControllerDeps {
   syncStoresAfterSnapshotApplied: (
     nextSnap: RepoSnapshot,
     switchedRepo: boolean,
-    options?: { skipRefsReload?: boolean; refreshFailed?: boolean },
+    options?: {
+      skipRefsReload?: boolean;
+      skipRemotesReload?: boolean;
+      skipTagsReload?: boolean;
+      skipMetadataReload?: boolean;
+      refreshFailed?: boolean;
+    },
   ) => void;
+  loadRemotesForActiveRepo?: (
+    repoId: string,
+    expectedGen: number,
+    options?: { readonly silentFallbackOnUnsupported?: boolean },
+  ) => Promise<{
+    readonly status: string;
+    readonly stateVersion: number | null;
+  }>;
+  loadTagsForActiveRepo?: (
+    repoId: string,
+    expectedGen: number,
+  ) => Promise<unknown>;
   bumpHistoryRefreshSeq: () => void;
   getExternalOpenWindowRegistry: () => ExternalOpenWindowRegistry;
   getWindowLabel: () => string;
@@ -562,6 +584,8 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
     void deps.loadRefsForActiveRepo(repoId, generation, {
       invalidateHistoryOnRefChange: record.invalidateHistoryOnRefChange,
     });
+    void deps.loadRemotesForActiveRepo?.(repoId, generation);
+    void deps.loadTagsForActiveRepo?.(repoId, generation);
   }
 
   /** 由广播侧直接发起可复用的引用树刷新请求，绑定请求履行序号与消费前履行状态核验句柄（P2-2 / P2-B） */
@@ -821,8 +845,12 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
           !headChanged,
         );
       }
+      // W4B-R1-P1-04 / P1-05：当控制器自身在手动刷新阶段负责独立元数据加载时，抑制交接窗口内广播抢发避免淘汰恢复核验请求；
+      // 未注入独立元数据加载器时保留常规元数据刷新。
       deps.syncStoresAfterSnapshotApplied(nextSnap, false, {
         skipRefsReload: true,
+        skipRemotesReload: deps.loadRemotesForActiveRepo !== undefined,
+        skipTagsReload: deps.loadTagsForActiveRepo !== undefined,
       });
       return true;
     }
@@ -1003,10 +1031,21 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
       }
     }
 
-    // 若本次未接收降级占位 refs 且调用方已触发刷新失败补偿链路（或由更新的在途刷新接管），则跳过重复并发重载
+    // 若本次未接收降级占位 refs 且调用方已触发刷新失败补偿链路（或由更新的在途刷新接管），则跳过重复并发重载；
+    // W4B-R1-P1-04：独立元数据（Remotes / Tags）刷新与引用树复用解耦，事务接纳成功后除非调用方显式接管，一律安排刷新
     deps.syncStoresAfterSnapshotApplied(snapshot, false, {
       skipRefsReload:
         refsAcceptable || hasRefreshFailure || deferRefsReloadToActiveRefresh,
+      skipRemotesReload:
+        params.skipRemotesReload === true ||
+        hasRefreshFailure ||
+        (deferRefsReloadToActiveRefresh &&
+          deps.loadRemotesForActiveRepo !== undefined),
+      skipTagsReload:
+        params.skipTagsReload === true ||
+        hasRefreshFailure ||
+        (deferRefsReloadToActiveRefresh &&
+          deps.loadTagsForActiveRepo !== undefined),
       refreshFailed: hasRefreshFailure,
     });
 
@@ -1160,6 +1199,11 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
         }
         deps.setPendingManualRefresh(null);
         const gen = repoStore.selectRepo(nextSnap.repoId);
+        // W4B-R1-P1-05：切入曾遗留未核实远端状态的仓库时，为新会话建立新的双确认恢复锁
+        deps.repoOperationState.rehydratePersistentRecoveryForSession?.(
+          nextSnap.repoId,
+          gen,
+        );
         if (repoStore.applySnapshot(nextSnap, { generation: gen })) {
           deps.syncStoresAfterSnapshotApplied(nextSnap, true);
         }
@@ -1287,10 +1331,16 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
           acceptedStateVersion: nextSnap.stateVersion,
           acceptedHeadOid: nextSnap.headOid,
         });
-        // W3B-R1-P1-05：工具栏 handleRefreshRepo 返回的手动刷新快照已由其自身发起绑定恢复确认上下文的引用树加载，
-        // 此处必须传入 skipRefsReload: true，避免 syncStoresAfterSnapshotApplied 重复发起第二次普通引用树加载导致前者被判为 superseded 而无法解锁。
+        // W3B-R1-P1-05 & W4B-R1-P1-04：工具栏 handleRefreshRepo 返回的手动刷新快照已由其自身发起绑定恢复确认上下文的引用树与元数据加载，
+        // 若控制器已注入元数据加载器则跳过此处重复发起，避免并发淘汰恢复确认中的远端/标签加载；否则交由 syncStoresAfterSnapshotApplied 补发。
         deps.syncStoresAfterSnapshotApplied(nextSnap, false, {
           skipRefsReload: matchedManualMeta !== null,
+          skipRemotesReload:
+            matchedManualMeta !== null &&
+            deps.loadRemotesForActiveRepo !== undefined,
+          skipTagsReload:
+            matchedManualMeta !== null &&
+            deps.loadTagsForActiveRepo !== undefined,
         });
         if (
           matchedManualMeta !== null &&
@@ -1348,6 +1398,17 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
               acceptedHeadOid: nextSnap.headOid,
             },
           );
+          // W4B-R1-P1-04：广播交接统一接纳路径下，若 handleRefreshRepo 未直接管理元数据加载，补发一次元数据刷新
+          if (
+            deps.loadRemotesForActiveRepo === undefined ||
+            deps.loadTagsForActiveRepo === undefined
+          ) {
+            deps.syncStoresAfterSnapshotApplied(nextSnap, false, {
+              skipRefsReload: true,
+              skipRemotesReload: deps.loadRemotesForActiveRepo !== undefined,
+              skipTagsReload: deps.loadTagsForActiveRepo !== undefined,
+            });
+          }
           if (
             wasRecovering &&
             !deps.repoOperationState.isRepoNeedsRecovery(nextSnap.repoId, gen)
@@ -1390,6 +1451,11 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
     };
     activeInFlightManualRefreshes.add(manualEntry);
     const reloadToken = repoStore.issueReloadToken(repoId);
+    // W4B-R1-P1-05：先确保按仓库持久保留的未核实状态已实例化为当前会话锁，再采样 initiatedLockSeq
+    deps.repoOperationState.rehydratePersistentRecoveryForSession?.(
+      repoId,
+      gen,
+    );
     const initiatedLockSeq =
       deps.repoOperationState.getWorkingCopyRecoveryLockSeq(repoId, gen);
     // R6-P1-03 路径 A：手动刷新发起的同步时刻立即推进刷新尝试代次，瞬间作废早于本次尝试的旧自动补偿 Diff 确认资格
@@ -1474,14 +1540,23 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
 
       if (shouldHandoffToIncoming) {
         deps.bumpHistoryRefreshSeq();
-        const wasRecovering = deps.repoOperationState.isRepoNeedsRecovery(repoId);
+        const wasRecovering = deps.repoOperationState.isRepoNeedsRecovery(
+          repoId,
+          gen,
+        );
+        const needsRemotesConfirm =
+          deps.repoOperationState.isWorkingCopyRemotesConfirmationRequired(
+            repoId,
+            gen,
+          );
         clearDeferredBroadcastRefsIfSameScope(repoId, gen);
         if (refsLoaderBridge === undefined) {
           recordLocalRefsFulfillment(repoId, gen);
         }
         manualEntry.refsLoadStarted = true;
         busyTokenTransferredToRefs = true;
-        void Promise.resolve(
+
+        const refsPromise = Promise.resolve(
           deps.loadRefsForActiveRepo(repoId, gen, {
             invalidateHistoryOnRefChange: false,
             snapshotOverride: refreshed,
@@ -1506,7 +1581,7 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
               freshRefs.headOid === refreshed.headOid &&
               isRefTreeConsistentWithSnapshot(refreshed, freshRefs)
             ) {
-              // W3B-R1-P1-05：同批次引用树加载成功且与已刷新快照 `(stateVersion, headOid)` 严格一致后，原子确认引用树恢复以解锁双阶段恢复锁
+              // W3B-R1-P1-05：同批次引用树加载成功且与已刷新快照 `(stateVersion, headOid)` 严格一致后，原子确认引用树恢复
               deps.repoOperationState.recordRepoRefsRecoveryAccepted(
                 repoId,
                 gen,
@@ -1517,27 +1592,81 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
                   expectedHeadOid: refreshed.headOid,
                 },
               );
-              if (
-                wasRecovering &&
-                !deps.repoOperationState.isRepoNeedsRecovery(repoId, gen)
-              ) {
-                repoStore.setError(null);
-                deps.setNotice(
-                  `仓库状态与引用树已刷新恢复 (state v${refreshed.stateVersion})，可继续执行分支操作。`,
-                );
-              }
-            } else if (
+              return true;
+            }
+            return false;
+          })
+          .catch(() => false);
+
+        // W4B-R1-P1-04 / P1-05：手动刷新同步刷新 Remotes 与 Tags；若恢复锁要求远端配置核验，等待对应版本成功接纳后再确认解锁
+        const remotesPromise =
+          deps.loadRemotesForActiveRepo !== undefined
+            ? Promise.resolve(
+                deps.loadRemotesForActiveRepo(repoId, gen, {
+                  silentFallbackOnUnsupported: !needsRemotesConfirm,
+                }),
+              )
+                .then((remotesResult) => {
+                  const activeStoreSnap =
+                    repoStore.snapshot?.repoId === repoId
+                      ? repoStore.snapshot
+                      : null;
+                  const storeAdvancedBeyondExpected =
+                    activeStoreSnap !== null &&
+                    (activeStoreSnap.stateVersion > refreshed.stateVersion ||
+                      (activeStoreSnap.stateVersion ===
+                        refreshed.stateVersion &&
+                        activeStoreSnap.headOid !== refreshed.headOid));
+                  if (
+                    remotesResult.status === 'accepted' &&
+                    remotesResult.stateVersion === refreshed.stateVersion &&
+                    !storeAdvancedBeyondExpected &&
+                    deps.isSameActiveRepoSession(repoId, gen)
+                  ) {
+                    deps.repoOperationState.recordRepoRemotesRecoveryAccepted(
+                      repoId,
+                      gen,
+                      {
+                        minLockSeq: initiatedLockSeq,
+                        confirmedRefreshAttemptSeq: initiatedRefreshAttemptSeq,
+                        expectedStateVersion: refreshed.stateVersion,
+                        expectedHeadOid: refreshed.headOid,
+                      },
+                    );
+                    return true;
+                  }
+                  return false;
+                })
+                .catch(() => false)
+            : Promise.resolve(false);
+
+        void deps.loadTagsForActiveRepo?.(repoId, gen);
+
+        void Promise.all([refsPromise, remotesPromise])
+          .then(([refsOk, remotesOk]) => {
+            if (!deps.isSameActiveRepoSession(repoId, gen)) {
+              return;
+            }
+            if (
               wasRecovering &&
-              deps.isSameActiveRepoSession(repoId, gen) &&
               !deps.repoOperationState.isRepoNeedsRecovery(repoId, gen)
             ) {
               repoStore.setError(null);
               deps.setNotice(
-                `仓库状态与引用树已刷新恢复 (state v${refreshed.stateVersion})，可继续执行分支操作。`,
+                `仓库状态、引用树与远端配置已刷新恢复 (state v${refreshed.stateVersion})，可继续执行仓库与远端操作。`,
+              );
+            } else if (
+              wasRecovering &&
+              deps.repoOperationState.isRepoNeedsRecovery(repoId, gen) &&
+              ((needsRemotesConfirm && !remotesOk) || !refsOk)
+            ) {
+              deps.setNotice(
+                !remotesOk && needsRemotesConfirm
+                  ? '本地仓库快照已刷新，但远端配置列表核验失败或版本未对齐，恢复锁继续生效，请再次刷新核实。'
+                  : '本地仓库快照已刷新，但引用树核验失败或未能与最新快照对齐，恢复锁继续生效，请再次刷新核实。',
               );
             }
           })
-          .catch(() => {})
           .finally(() => {
             deps.repoOperationState.endInFlightManualRefresh(
               repoId,
@@ -1610,6 +1739,7 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
     options:
       | {
           skipRefsReload?: boolean;
+          skipMetadataReload?: boolean;
           initiatedRefreshAttemptSeq?: number;
           /** 标记为写后自动补偿重扫（严禁具备推进或解除恢复锁的资格，W3B-R1-P1-05） */
           autoCompensating?: boolean;
@@ -1778,6 +1908,7 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
       });
       deps.syncStoresAfterSnapshotApplied(refreshed, false, {
         skipRefsReload: options?.skipRefsReload,
+        skipMetadataReload: options?.skipMetadataReload,
       });
       if (options?.skipRefsReload !== true) {
         // P2-A：普通重扫（如 Working Copy 状态横幅错误重试）接管后，若 snapshotSync 因同版本未发起引用加载，
@@ -1880,6 +2011,7 @@ export function createRepoSnapshotController(deps: RepoSnapshotControllerDeps) {
     repoId: string,
     options?: {
       skipRefsReload?: boolean;
+      skipMetadataReload?: boolean;
       initiatedRefreshAttemptSeq?: number;
       /** 标记为写后自动补偿重扫（严禁具备推进或解除恢复锁的资格，W3B-R1-P1-05） */
       autoCompensating?: boolean;

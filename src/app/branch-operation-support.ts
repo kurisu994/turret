@@ -32,6 +32,9 @@ export interface TransactionalApplyParams {
   initiatedRefreshAttemptSeq?: number;
   /** 本次核验 Fetch 实际请求的远端别名（仅用于与强推恢复锁绑定的原强推目标远端比对，W3B-R1-P1-05） */
   verifiedRemoteName?: string | null;
+  /** 可选：调用方已自行同步远端/标签元数据时跳过重复拉取（W4B-R1-P1-04） */
+  skipRemotesReload?: boolean;
+  skipTagsReload?: boolean;
 }
 
 /** 引用树刷新选项 */

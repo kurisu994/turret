@@ -17,6 +17,7 @@ import type { RepoOperationState } from './repo-operation-state.svelte';
 import { createRepoSnapshotController } from './repo-snapshot-controller';
 import { createRepoWriteOperations } from './repo-write-operations';
 import { createRefsLoader } from './refs-loader';
+import { createRemotesTagsLoader } from './remotes-tags-loader';
 import type { ShellDerivedState } from './shell-derived.svelte';
 import type { ShellViewState } from './shell-view-state.svelte';
 import { createSnapshotSyncController } from './snapshot-sync-controller';
@@ -66,6 +67,34 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     repoOperationState,
   });
 
+  const remotesTagsLoader = createRemotesTagsLoader({
+    isSameActiveRepoSession,
+    setRemotesState: (next) => {
+      ui.repoRemotesRepoId = next.repoId;
+      if (next.remotes !== null || next.repoId === null || (!next.loading && next.error === null)) {
+        ui.repoRemotes = next.remotes;
+      }
+      ui.repoRemotesStateVersion = next.stateVersion;
+      ui.repoRemotesLoading = next.loading;
+      ui.repoRemotesError = next.error;
+    },
+    getRemotesRepoId: () => ui.repoRemotesRepoId,
+    getRemotesStateVersion: () => ui.repoRemotesStateVersion,
+    setTagsState: (next) => {
+      ui.repoTagsRepoId = next.repoId;
+      if (next.tags !== null || next.repoId === null || (!next.loading && next.error === null)) {
+        ui.repoTags = next.tags;
+      }
+      ui.repoTagsStateVersion = next.stateVersion;
+      ui.repoTagsLoading = next.loading;
+      ui.repoTagsError = next.error;
+    },
+    getTagsRepoId: () => ui.repoTagsRepoId,
+    getTagsStateVersion: () => ui.repoTagsStateVersion,
+    getVerifyTagSignatures: () => ui.repoTagsVerifySignatures,
+    sanitizeError: deps.sanitizeToolbarError,
+  });
+
   const snapshotSync = createSnapshotSyncController({
     focusStore: deps.focusStore,
     repoOperationState,
@@ -85,6 +114,9 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     },
     cancelVerticalDrag: deps.cancelVerticalDrag,
     resetRefsForRepoSwitch: refsLoader.resetRefsForRepoSwitch,
+    resetRemotesTagsForRepoSwitch: remotesTagsLoader.resetForRepoSwitch,
+    loadRemotesForActiveRepo: remotesTagsLoader.loadRemotesForActiveRepo,
+    loadTagsForActiveRepo: remotesTagsLoader.loadTagsForActiveRepo,
     bumpHistoryRefreshSeq: () => {
       ui.historyRefreshSeq += 1;
     },
@@ -99,6 +131,9 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     },
     resetBranchCreateDialogState: () => {
       ui.resetBranchCreateDialogState();
+    },
+    resetWave4Dialogs: () => {
+      ui.resetWave4Dialogs();
     },
     setBranchOpDialog: (dialog) => {
       ui.branchOpDialog = dialog;
@@ -128,6 +163,8 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     getRepoRefs: () => ui.repoRefs,
     acceptTransactionalRefs: refsLoader.acceptTransactionalRefs,
     syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
+    loadRemotesForActiveRepo: remotesTagsLoader.loadRemotesForActiveRepo,
+    loadTagsForActiveRepo: remotesTagsLoader.loadTagsForActiveRepo,
     bumpHistoryRefreshSeq: () => {
       ui.historyRefreshSeq += 1;
     },
@@ -168,7 +205,9 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
         ui.revertDialogTarget !== null ||
         ui.resetDialogTarget !== null ||
         ui.revertAbortDialogOpen ||
-        ui.forcePushDialogOpen,
+        ui.forcePushDialogOpen ||
+        ui.remoteDialog !== null ||
+        ui.tagDialog !== null,
     }),
   });
 
@@ -259,10 +298,20 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     if (!isSameActiveRepoSession(repoId, capturedGen)) {
       return false;
     }
+    // W4B-R1-P1-05：先确保跨切仓持久未核实远端状态已在当前会话实例化，再采样锁代次与确认需求
+    repoOperationState.rehydratePersistentRecoveryForSession?.(
+      repoId,
+      capturedGen,
+    );
     const initiatedLockSeq = repoOperationState.getWorkingCopyRecoveryLockSeq(
       repoId,
       capturedGen,
     );
+    const needsRemotesConfirm =
+      repoOperationState.isWorkingCopyRemotesConfirmationRequired(
+        repoId,
+        capturedGen,
+      );
     // R6-P1-03 路径 A：恢复横幅发起刷新恢复的同步时刻立即推进刷新尝试代次，瞬间作废早于本次尝试的旧自动补偿与旧手动刷新确认资格
     const initiatedRefreshAttemptSeq =
       repoOperationState.beginRepoRefreshAttempt(repoId, capturedGen);
@@ -274,6 +323,7 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
         {
           initiatedRefreshAttemptSeq,
           skipRefsReload: true,
+          skipMetadataReload: true,
           explicitManualRefresh: true,
         },
       );
@@ -294,28 +344,50 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
         return false;
       }
       const refreshedSnap = rescanResult.snapshot;
-      const refsResult =
+      // W4B-R1-P1-05：恢复核验同时等待同批次引用树与远端列表结果，严禁仅靠快照或 void 启动就提前解除恢复锁
+      const refsPromise =
         rescanResult.reusedRefsLoad !== null &&
         rescanResult.reusedRefsLoad !== undefined
-          ? await rescanResult.reusedRefsLoad.promise
-          : await refsLoader.loadRefsForActiveRepoWithStatus(
-              repoId,
-              capturedGen,
-              {
-                invalidateHistoryOnRefChange: true,
-                snapshotOverride: refreshedSnap,
-              },
-            );
+          ? rescanResult.reusedRefsLoad.promise
+          : refsLoader.loadRefsForActiveRepoWithStatus(repoId, capturedGen, {
+              invalidateHistoryOnRefChange: true,
+              snapshotOverride: refreshedSnap,
+            });
+      const remotesPromise = remotesTagsLoader.loadRemotesForActiveRepo(
+        repoId,
+        capturedGen,
+        { silentFallbackOnUnsupported: !needsRemotesConfirm },
+      );
+      void remotesTagsLoader.loadTagsForActiveRepo(repoId, capturedGen);
+      const [refsResult, remotesResult] = await Promise.all([
+        refsPromise,
+        remotesPromise,
+      ]);
+
       const freshRefs = refsResult.status === 'accepted' ? refsResult.refs : null;
-      if (
+      const refsVerified =
         freshRefs !== null &&
         isSameActiveRepoSession(repoId, capturedGen) &&
         (freshRefs.stateVersion === 0 ||
           freshRefs.stateVersion === refreshedSnap.stateVersion) &&
         freshRefs.headOid === refreshedSnap.headOid &&
-        isRefTreeConsistentWithSnapshot(refreshedSnap, freshRefs)
-      ) {
-        // R6-P1-04 / W3B-R1-P1-05：引用树与快照 `(stateVersion, headOid)` 双确认后解除分支锁并原子确认引用树恢复，绝不越权清除未满足 Diff 确认的工作副本锁
+        isRefTreeConsistentWithSnapshot(refreshedSnap, freshRefs);
+
+      const activeStoreSnap =
+        repoStore.snapshot?.repoId === repoId ? repoStore.snapshot : null;
+      const storeAdvancedBeyondExpected =
+        activeStoreSnap !== null &&
+        (activeStoreSnap.stateVersion > refreshedSnap.stateVersion ||
+          (activeStoreSnap.stateVersion === refreshedSnap.stateVersion &&
+            activeStoreSnap.headOid !== refreshedSnap.headOid));
+      const remotesVerified =
+        remotesResult.status === 'accepted' &&
+        remotesResult.stateVersion === refreshedSnap.stateVersion &&
+        !storeAdvancedBeyondExpected &&
+        isSameActiveRepoSession(repoId, capturedGen);
+
+      if (refsVerified) {
+        // R6-P1-04 / W3B-R1-P1-05：引用树与快照 `(stateVersion, headOid)` 双确认后解除分支锁并原子确认引用树恢复，绝不越权清除未满足 Diff/Remotes 确认的工作副本锁
         repoOperationState.clearRepoNeedsRecovery(repoId, {
           scope: 'branch',
         });
@@ -325,31 +397,62 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
           expectedStateVersion: refreshedSnap.stateVersion,
           expectedHeadOid: refreshedSnap.headOid,
         });
-        if (!repoOperationState.isRepoNeedsRecovery(repoId, capturedGen)) {
-          repoStore.setError(null);
-          ui.setShellNotice({
-            level: 'success',
-            category: 'success',
-            title: '仓库状态已恢复',
-            message: `仓库状态与引用树已刷新恢复 (state v${refreshedSnap.stateVersion})，可继续执行仓库与远端操作。`,
-            nextStep: null,
-          });
-          return true;
-        }
-      } else if (
-        refsResult.status === 'failed' &&
+      }
+      if (remotesVerified) {
+        // W4B-R1-P1-05：远端列表与对应仓库、会话及快照版本严格一致后才确认远端配置恢复
+        repoOperationState.recordRepoRemotesRecoveryAccepted(
+          repoId,
+          capturedGen,
+          {
+            minLockSeq: initiatedLockSeq,
+            confirmedRefreshAttemptSeq: initiatedRefreshAttemptSeq,
+            expectedStateVersion: refreshedSnap.stateVersion,
+            expectedHeadOid: refreshedSnap.headOid,
+          },
+        );
+      }
+
+      if (
+        isSameActiveRepoSession(repoId, capturedGen) &&
+        !repoOperationState.isRepoNeedsRecovery(repoId, capturedGen)
+      ) {
+        repoStore.setError(null);
+        ui.setShellNotice({
+          level: 'success',
+          category: 'success',
+          title: '仓库状态已恢复',
+          message: `仓库状态、引用树与远端配置已刷新恢复 (state v${refreshedSnap.stateVersion})，可继续执行仓库与远端操作。`,
+          nextStep: null,
+        });
+        return true;
+      }
+
+      if (
         isSameActiveRepoSession(repoId, capturedGen) &&
         repoOperationState.isRepoNeedsRecovery(repoId, capturedGen)
       ) {
-        ui.setShellNotice({
-          level: 'warning',
-          category: 'partial',
-          title: '引用树核验未完成（恢复锁仍生效）',
-          message:
-            '本地仓库快照已刷新，但引用树加载失败或未能与最新快照对齐，已继续保持恢复锁。',
-          nextStep:
-            '请点击「刷新恢复」重试，或通过「Fetch 核对远端」同步最新远端引用状态。',
-        });
+        if (needsRemotesConfirm && !remotesVerified) {
+          ui.setShellNotice({
+            level: 'warning',
+            category: 'partial',
+            title: '远端配置核验未完成（恢复锁仍生效）',
+            message:
+              remotesResult.error !== null
+                ? `本地仓库快照已刷新，但远端配置列表核验失败：${remotesResult.error.message}，已继续保持恢复锁。`
+                : '本地仓库快照已刷新，但远端配置列表未能按当前版本成功接纳，已继续保持恢复锁。',
+            nextStep: '请点击「刷新恢复」重试，待远端配置与引用树均核实完成后再继续写操作。',
+          });
+        } else if (!refsVerified) {
+          ui.setShellNotice({
+            level: 'warning',
+            category: 'partial',
+            title: '引用树核验未完成（恢复锁仍生效）',
+            message:
+              '本地仓库快照已刷新，但引用树加载失败或未能与最新快照对齐，已继续保持恢复锁。',
+            nextStep:
+              '请点击「刷新恢复」重试，或通过「Fetch 核对远端」同步最新远端引用状态。',
+          });
+        }
       }
       return false;
     } catch (err) {
@@ -407,6 +510,11 @@ export function createShellRepoPipeline(deps: ShellRepoPipelineDeps) {
     isSameActiveRepoSession,
     loadRefsForActiveRepo: refsLoader.loadRefsForActiveRepo,
     loadRefsForActiveRepoWithStatus: refsLoader.loadRefsForActiveRepoWithStatus,
+    loadRemotesForActiveRepo: remotesTagsLoader.loadRemotesForActiveRepo,
+    loadTagsForActiveRepo: remotesTagsLoader.loadTagsForActiveRepo,
+    acceptTransactionalRemotes: remotesTagsLoader.acceptTransactionalRemotes,
+    resetRemotesTagsForRepoSwitch: remotesTagsLoader.resetForRepoSwitch,
+    clearRemotesTagsIfRepoMismatch: remotesTagsLoader.clearIfRepoMismatch,
     syncStoresAfterSnapshotApplied: snapshotSync.syncStoresAfterSnapshotApplied,
     applyTransactionalRepoAndRefs: repoSnapshot.applyTransactionalRepoAndRefs,
     handleBroadcastSnapshot: repoSnapshot.handleBroadcastSnapshot,

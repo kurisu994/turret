@@ -5,6 +5,8 @@ import {
   type FileStatusEntry,
   type PullStrategy,
   type RefTreeSnapshot,
+  type RemoteEntry,
+  type TagEntry,
 } from '$lib/ipc';
 import { draftStore } from '$stores/draft.svelte';
 import {
@@ -181,6 +183,56 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
   const activeRepoRefs = $derived<RefTreeSnapshot | null>(
     ui.repoRefs !== null && ui.repoRefs.repoId === repoStore.activeRepoId
       ? ui.repoRefs
+      : null,
+  );
+
+  /** 当前活跃仓库的权威远端列表（严格按 activeRepoId 隔离，切仓绝不串写） */
+  const activeRepoRemotes = $derived<readonly RemoteEntry[] | null>(
+    repoStore.activeRepoId !== null &&
+      ui.repoRemotesRepoId === repoStore.activeRepoId
+      ? ui.repoRemotes
+      : null,
+  );
+
+  /** 当前活跃仓库权威远端配置变化单调代次（用于识别异步建通道期间完整 A->B->A 翻转，W4B-R1-P1-03） */
+  const activeRepoRemotesRevision = $derived<number>(
+    repoStore.activeRepoId !== null &&
+      ui.repoRemotesRepoId === repoStore.activeRepoId
+      ? ui.repoRemotesRevision
+      : 0,
+  );
+
+  /** 当前活跃仓库的权威标签列表（严格按 activeRepoId 隔离，切仓绝不串写） */
+  const activeRepoTags = $derived<readonly TagEntry[] | null>(
+    repoStore.activeRepoId !== null &&
+      ui.repoTagsRepoId === repoStore.activeRepoId
+      ? ui.repoTags
+      : null,
+  );
+
+  const activeRepoRemotesLoading = $derived<boolean>(
+    repoStore.activeRepoId !== null &&
+      ui.repoRemotesRepoId === repoStore.activeRepoId &&
+      ui.repoRemotesLoading,
+  );
+
+  const activeRepoRemotesError = $derived<string | null>(
+    repoStore.activeRepoId !== null &&
+      ui.repoRemotesRepoId === repoStore.activeRepoId
+      ? ui.repoRemotesError
+      : null,
+  );
+
+  const activeRepoTagsLoading = $derived<boolean>(
+    repoStore.activeRepoId !== null &&
+      ui.repoTagsRepoId === repoStore.activeRepoId &&
+      ui.repoTagsLoading,
+  );
+
+  const activeRepoTagsError = $derived<string | null>(
+    repoStore.activeRepoId !== null &&
+      ui.repoTagsRepoId === repoStore.activeRepoId
+      ? ui.repoTagsError
       : null,
   );
 
@@ -452,6 +504,17 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     }),
   );
 
+  const canNewTagNow = $derived<boolean>(
+    repoStore.snapshot !== null &&
+      repoStore.snapshot.headKind !== 'Unborn' &&
+      repoStore.snapshot.headOid !== null &&
+      !isWorkingCopyWriteBlocked,
+  );
+
+  const canManageRemotesNow = $derived<boolean>(
+    repoStore.snapshot !== null && !isWorkingCopyWriteBlocked,
+  );
+
   const activeLocalBranchNames = $derived.by<readonly string[]>(() =>
     deriveActiveLocalBranchNames(activeRepoRefs, repoStore.snapshot),
   );
@@ -592,6 +655,27 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     get activeRepoRefs() {
       return activeRepoRefs;
     },
+    get activeRepoRemotes() {
+      return activeRepoRemotes;
+    },
+    get activeRepoRemotesRevision() {
+      return activeRepoRemotesRevision;
+    },
+    get activeRepoTags() {
+      return activeRepoTags;
+    },
+    get activeRepoRemotesLoading() {
+      return activeRepoRemotesLoading;
+    },
+    get activeRepoRemotesError() {
+      return activeRepoRemotesError;
+    },
+    get activeRepoTagsLoading() {
+      return activeRepoTagsLoading;
+    },
+    get activeRepoTagsError() {
+      return activeRepoTagsError;
+    },
     get activeRepoLabel() {
       return activeRepoLabel;
     },
@@ -720,6 +804,12 @@ export function createShellDerivedState(deps: ShellDerivedDeps) {
     },
     get canCheckoutBranchNow() {
       return syncAndBranchCapabilities.canCheckoutBranchNow;
+    },
+    get canNewTagNow() {
+      return canNewTagNow;
+    },
+    get canManageRemotesNow() {
+      return canManageRemotesNow;
     },
     get activeLocalBranchNames() {
       return activeLocalBranchNames;

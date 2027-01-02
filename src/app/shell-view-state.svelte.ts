@@ -1,10 +1,15 @@
 // 应用壳响应式视图状态容器（Svelte 5 Runes）：仅保管壳层 UI、对话框、历史选区与 AI 配置同步状态，不含业务控制逻辑或 IPC 副作用。
+import { untrack } from 'svelte';
 import type {
   BookmarkStoreSnapshot,
   CommitSummaryEntry,
   DiffBasis,
   RefTreeSnapshot,
+  RemoteEntry,
+  TagEntry,
 } from '$lib/ipc';
+import type { RemoteDialogRequest } from '../components/sidebar/remotes-model';
+import type { TagDialogRequest } from '../components/sidebar/tags-model';
 import type { VerticalSplitterKind } from '$stores/layout.svelte';
 import { repoStore } from '$stores/repo.svelte';
 import type { DiffViewMode } from '../components/diff-viewer/diffViewerModel';
@@ -27,6 +32,7 @@ import {
   type RevertAbortConfirmationBaseline,
 } from './history-operations';
 import type { PendingManualRefresh } from './repo-snapshot-controller';
+import { haveRemotesAuthorityChanged } from './remotes-tags-loader';
 import type { AppliedRepoMeta } from './snapshot-sync-controller';
 import type {
   SettingsTab,
@@ -128,6 +134,51 @@ export class ShellViewState {
   revertAbortBaseline = $state<RevertAbortConfirmationBaseline | null>(null);
   forcePushDialogOpen = $state<boolean>(false);
   forcePushOpenToken = $state<number>(0);
+
+  // ── M1.2 Wave 4B（Remotes 12D.3 / Tags 12E.2）只读元数据与模态对话框态 ──
+  private _repoRemotesRepoId = $state<string | null>(null);
+  private _repoRemotes = $state<readonly RemoteEntry[] | null>(null);
+  /** 权威远端列表变化单调代次：每次归属仓库变化、权威列表变为 null 或远端配置/指纹变化均严格递增（防 A->B->A 翻转绕过，W4B-R1-P1-03） */
+  repoRemotesRevision = $state<number>(0);
+  repoRemotesStateVersion = $state<number | null>(null);
+  repoRemotesLoading = $state<boolean>(false);
+  repoRemotesError = $state<string | null>(null);
+
+  /** 当前权威远端列表所属仓库 ID（仓库切换时同步递增远端变化代次） */
+  get repoRemotesRepoId(): string | null {
+    return this._repoRemotesRepoId;
+  }
+
+  set repoRemotesRepoId(next: string | null) {
+    const prev = untrack(() => this._repoRemotesRepoId);
+    if (prev !== next) {
+      this.repoRemotesRevision = untrack(() => this.repoRemotesRevision) + 1;
+    }
+    this._repoRemotesRepoId = next;
+  }
+
+  /** 当前活跃仓库的权威远端配置列表（内容/指纹变更或失效为 null 时同步推进单调代次） */
+  get repoRemotes(): readonly RemoteEntry[] | null {
+    return this._repoRemotes;
+  }
+
+  set repoRemotes(next: readonly RemoteEntry[] | null) {
+    const prev = untrack(() => this._repoRemotes);
+    if (haveRemotesAuthorityChanged(prev, next)) {
+      this.repoRemotesRevision = untrack(() => this.repoRemotesRevision) + 1;
+    }
+    this._repoRemotes = next;
+  }
+  repoTagsRepoId = $state<string | null>(null);
+  repoTags = $state<readonly TagEntry[] | null>(null);
+  repoTagsStateVersion = $state<number | null>(null);
+  repoTagsLoading = $state<boolean>(false);
+  repoTagsError = $state<string | null>(null);
+  repoTagsVerifySignatures = $state<boolean>(false);
+  remoteDialog = $state<RemoteDialogRequest | null>(null);
+  remoteDialogOpenToken = $state<number>(0);
+  tagDialog = $state<TagDialogRequest | null>(null);
+  tagDialogOpenToken = $state<number>(0);
 
   // ── AI 后端配置同步单调确认版本号与恢复阻断态 ──
   aiConfigState = $state<AppAiConfigState>(createInitialAiConfigState());
@@ -400,6 +451,57 @@ export class ShellViewState {
     this.forcePushDialogOpen = false;
   }
 
+  /** 打开远端管理对话框并分配唯一打开令牌（12D.3） */
+  openRemoteDialog(request: RemoteDialogRequest): number {
+    const nextToken = ++this.wave3DialogTokenSeq;
+    this.remoteDialogOpenToken = nextToken;
+    this.remoteDialog = request;
+    return nextToken;
+  }
+
+  /** 按打开令牌安全关闭远端管理对话框 */
+  closeRemoteDialog(expectedToken?: number): void {
+    if (expectedToken !== undefined && expectedToken !== this.remoteDialogOpenToken) {
+      return;
+    }
+    this.remoteDialogOpenToken = ++this.wave3DialogTokenSeq;
+    this.remoteDialog = null;
+  }
+
+  /** 打开标签管理对话框并分配唯一打开令牌（12E.2） */
+  openTagDialog(request: TagDialogRequest): number {
+    const nextToken = ++this.wave3DialogTokenSeq;
+    this.tagDialogOpenToken = nextToken;
+    this.tagDialog = request;
+    return nextToken;
+  }
+
+  /** 按打开令牌安全关闭标签管理对话框 */
+  closeTagDialog(expectedToken?: number): void {
+    if (expectedToken !== undefined && expectedToken !== this.tagDialogOpenToken) {
+      return;
+    }
+    this.tagDialogOpenToken = ++this.wave3DialogTokenSeq;
+    this.tagDialog = null;
+  }
+
+  /** 切仓或会话代次变更时统一清理 Wave 4B Remotes / Tags 弹窗状态并推进打开令牌 */
+  resetWave4Dialogs(): void {
+    if (this.remoteDialog === null && this.tagDialog === null) {
+      return;
+    }
+    const nextToken = ++this.wave3DialogTokenSeq;
+    this.remoteDialogOpenToken = nextToken;
+    this.remoteDialog = null;
+    this.tagDialogOpenToken = nextToken;
+    this.tagDialog = null;
+  }
+
+  /** 判断当前是否存在 Wave 4B（Remotes / Tags）模态对话框处于打开态 */
+  isWave4ModalOpen(): boolean {
+    return this.remoteDialog !== null || this.tagDialog !== null;
+  }
+
   /** 判断当前是否存在工作副本危险确认模态（Hunk 丢弃或文件丢弃确认框）处于打开态 */
   isWorkingCopyDiscardModalOpen(): boolean {
     return this.hunkDiscardDialogOpen || this.fileDiscardDialogOpen;
@@ -417,11 +519,12 @@ export class ShellViewState {
     );
   }
 
-  /** 判断当前是否存在阻断普通远端同步（Fetch / Pull / Push）的危险确认模态（含工作副本丢弃、Wave 3B 高危模态与 New Branch 模态，W3B-R2-P1-01 / W3B-R2-P1-02） */
+  /** 判断当前是否存在阻断普通远端同步（Fetch / Pull / Push）的危险确认模态（含工作副本丢弃、Wave 3B/4B 模态与 New Branch 模态） */
   isSyncBlockingModalOpen(): boolean {
     return (
       this.isWorkingCopyDiscardModalOpen() ||
       this.isWave3DangerousModalOpen() ||
+      this.isWave4ModalOpen() ||
       this.branchCreateDialogOpen
     );
   }
@@ -440,7 +543,9 @@ export class ShellViewState {
       this.revertDialogTarget !== null ||
       this.resetDialogTarget !== null ||
       this.revertAbortDialogOpen ||
-      this.forcePushDialogOpen
+      this.forcePushDialogOpen ||
+      this.remoteDialog !== null ||
+      this.tagDialog !== null
     );
   }
 
