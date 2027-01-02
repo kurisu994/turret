@@ -165,6 +165,11 @@ export function createShellWorkspaceInteractions(
     },
     openNewBranchDialog: branchOps.openNewBranchDialog,
     openCheckoutBranchDialog: branchOps.openCheckoutBranchDialog,
+    openNewTagDialog: () => {
+      if (derived.canNewTagNow) {
+        ui.openTagDialog({ mode: 'create' });
+      }
+    },
     handleToggleAmendAction: repoPipeline.handleToggleAmendAction,
     handleCommitAction: repoPipeline.handleCommitAction,
   });
@@ -229,6 +234,16 @@ export function createShellWorkspaceInteractions(
       runSyncPush: syncOps.runSyncPush,
       openNewBranchDialog: branchOps.openNewBranchDialog,
       openCheckoutBranchDialog: branchOps.openCheckoutBranchDialog,
+      openManageRemotesDialog: () => {
+        if (derived.canManageRemotesNow) {
+          ui.openRemoteDialog({ mode: 'add' });
+        }
+      },
+      openNewTagDialog: () => {
+        if (derived.canNewTagNow) {
+          ui.openTagDialog({ mode: 'create' });
+        }
+      },
       openCloneDialogFromAction: bookmarkClone.openCloneDialogFromAction,
       minimizeNativeWindow: async () => {
         const bridge = deps.resolveActiveWindowBridge();

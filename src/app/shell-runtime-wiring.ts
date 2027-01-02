@@ -19,6 +19,7 @@ import { createAiActivityCoordinator } from './ai-activity-coordinator';
 import { createAppAiConfigController } from './ai-config';
 import { createShellBranchOperations } from './branch-operations-bundle';
 import { createNativeLayoutController } from './native-layout-controller';
+import { createRemoteOperations } from './remote-operations';
 import { createRepoOperationState } from './repo-operation-state.svelte';
 import { APP_SHELL_DELIVERED_WAVES } from './shell-constants';
 import { createShellDerivedState } from './shell-derived.svelte';
@@ -31,6 +32,7 @@ import {
   createShellWorkspaceInteractions,
 } from './shell-workspace-interactions';
 import { createShellSyncOperations } from './sync-operations-bundle';
+import { createTagOperations } from './tag-operations';
 
 /** 应用壳运行期依赖注入入参（由 App.svelte 注入组件级纯函数与响应式 Props Getter） */
 export interface ShellRuntimeWiringDeps {
@@ -153,6 +155,59 @@ export function createShellRuntimeWiring(deps: ShellRuntimeWiringDeps) {
     invokeCancelBackendOperation: deps.invokeCancelBackendOperation,
   });
 
+  const remoteOps = createRemoteOperations({
+    activityController: deps.activityController,
+    repoOperationState,
+    invokeCancelBackendOperation: deps.invokeCancelBackendOperation,
+    cancelActiveSyncOperation: syncOps.cancelActiveSyncOperation,
+    isSameActiveRepoSession: repoPipeline.isSameActiveRepoSession,
+    isAnyOperationBusy: () => derived.isAnyOperationBusy,
+    rescanRepoSnapshot: repoPipeline.rescanRepoSnapshot,
+    loadRefsForActiveRepo: repoPipeline.loadRefsForActiveRepo,
+    loadRemotesForActiveRepo: repoPipeline.loadRemotesForActiveRepo,
+    acceptTransactionalRemotes: repoPipeline.acceptTransactionalRemotes,
+    syncStoresAfterSnapshotApplied: repoPipeline.syncStoresAfterSnapshotApplied,
+    applyTransactionalRepoAndRefs: repoPipeline.applyTransactionalRepoAndRefs,
+    getHistoryRefName: () => ui.historyRefName,
+    setHistoryRefName: (ref) => {
+      ui.historyRefName = ref;
+    },
+    bumpHistoryRefreshSeq: () => {
+      ui.historyRefreshSeq += 1;
+    },
+    setNotice: (notice) => {
+      ui.setShellNotice(notice);
+    },
+    sanitizeToolbarError: deps.sanitizeToolbarError,
+    redactActivityText: deps.redactActivityText,
+  });
+
+  const tagOps = createTagOperations({
+    activityController: deps.activityController,
+    repoOperationState,
+    invokeCancelBackendOperation: deps.invokeCancelBackendOperation,
+    cancelActiveSyncOperation: syncOps.cancelActiveSyncOperation,
+    executeCheckoutRef: branchOps.executeCheckoutRef,
+    isSameActiveRepoSession: repoPipeline.isSameActiveRepoSession,
+    isAnyOperationBusy: () => derived.isAnyOperationBusy,
+    rescanRepoSnapshot: repoPipeline.rescanRepoSnapshot,
+    loadRefsForActiveRepo: repoPipeline.loadRefsForActiveRepo,
+    loadTagsForActiveRepo: repoPipeline.loadTagsForActiveRepo,
+    syncStoresAfterSnapshotApplied: repoPipeline.syncStoresAfterSnapshotApplied,
+    applyTransactionalRepoAndRefs: repoPipeline.applyTransactionalRepoAndRefs,
+    getCurrentRemotes: () => derived.activeRepoRemotes,
+    getCurrentRemotesRevision: () => derived.activeRepoRemotesRevision,
+    getCurrentTags: () => derived.activeRepoTags,
+    bumpHistoryRefreshSeq: () => {
+      ui.historyRefreshSeq += 1;
+    },
+    setNotice: (notice) => {
+      ui.setShellNotice(notice);
+    },
+    sanitizeToolbarError: deps.sanitizeToolbarError,
+    redactActivityText: deps.redactActivityText,
+  });
+
   const interactions = createShellWorkspaceInteractions({
     ui,
     derived,
@@ -179,6 +234,7 @@ export function createShellRuntimeWiring(deps: ShellRuntimeWiringDeps) {
     viewNav,
     branchOps,
     syncOps,
+    tagOps,
     bookmarkClone: interactions.bookmarkClone,
   });
 
@@ -204,6 +260,8 @@ export function createShellRuntimeWiring(deps: ShellRuntimeWiringDeps) {
     viewNav,
     branchOps,
     syncOps,
+    remoteOps,
+    tagOps,
     interactions,
     nativeMenuSync,
     slotBindings,

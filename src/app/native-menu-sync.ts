@@ -37,6 +37,8 @@ export interface NativeMenuSyncInput {
   canPushNow: boolean;
   canNewBranchNow: boolean;
   canCheckoutBranchNow: boolean;
+  canNewTagNow?: boolean;
+  canManageRemotesNow?: boolean;
   /** 是否有模态确认框打开（打开期间阻断全部背景写菜单项，R2-P1-07） */
   isModalOpen?: boolean;
   /** 当前活跃仓库是否处于前端或后端恢复锁（恢复期间阻断全部工作区写菜单项并保留 Refresh 可用，R2-P1-07） */
@@ -158,6 +160,29 @@ export function buildNativeMenuSyncPayload(input: NativeMenuSyncInput): {
       return {
         ...item,
         enabled: item.enabled && snap !== null && !input.isBusy && !writeBlocked,
+      };
+    }
+    if (item.id === 'tag.new') {
+      const canTag =
+        input.canNewTagNow !== undefined
+          ? input.canNewTagNow
+          : snap !== null &&
+            snap.headKind !== 'Unborn' &&
+            snap.headOid !== null &&
+            !input.isBusy;
+      return {
+        ...item,
+        enabled: item.enabled && canTag && !writeBlocked,
+      };
+    }
+    if (item.id === 'remote.manage') {
+      const canManage =
+        input.canManageRemotesNow !== undefined
+          ? input.canManageRemotesNow
+          : snap !== null && !input.isBusy;
+      return {
+        ...item,
+        enabled: item.enabled && canManage && !writeBlocked,
       };
     }
     return item;

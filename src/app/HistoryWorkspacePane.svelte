@@ -5,6 +5,7 @@
   import { repoStore } from '$stores/repo.svelte';
   import CommitDetails from '../components/commit-list/CommitDetails.svelte';
   import CommitList from '../components/commit-list/CommitList.svelte';
+  import { buildTagPresetFromCommit } from '../components/sidebar/tags-model';
   import type { DiffViewMode } from '../components/diff-viewer/DiffViewer.svelte';
   import ImageDiff from '../components/diff-viewer/ImageDiff.svelte';
   import MetadataDiff from '../components/diff-viewer/MetadataDiff.svelte';
@@ -68,6 +69,16 @@
     });
   }
 
+  function handleNewTagFromCommit(entry: CommitSummaryEntry): void {
+    if (shellDerived.isWorkingCopyWriteBlocked) {
+      return;
+    }
+    ui.openTagDialog({
+      mode: 'create',
+      presetTarget: buildTagPresetFromCommit(entry),
+    });
+  }
+
   function handleRequestRevertCommit(entry: CommitSummaryEntry): void {
     if (shellDerived.isWorkingCopyWriteBlocked) {
       return;
@@ -111,6 +122,7 @@
       onCopyCommitSha={handleCopyCommitSha}
       onCheckoutCommit={branchOps ? handleCheckoutCommit : undefined}
       onNewBranchFromCommit={branchOps ? handleNewBranchFromCommit : undefined}
+      onNewTagFromCommit={handleNewTagFromCommit}
       onRequestRevertCommit={handleRequestRevertCommit}
       onRequestResetCommit={handleRequestResetCommit}
     />

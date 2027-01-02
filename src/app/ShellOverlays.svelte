@@ -17,11 +17,14 @@
   } from '../components/commit-list/RevertDialog.svelte';
   import { redactCommandError } from '../components/toolbar/Activity.redact';
   import ForcePushLeaseDialog from '../components/toolbar/ForcePushLeaseDialog.svelte';
+  import RemoteDialog from '../components/sidebar/RemoteDialog.svelte';
+  import TagDialog from '../components/sidebar/TagDialog.svelte';
   import Stash from '../components/toolbar/Stash.svelte';
   import type { AppAiConfigController } from './ai-config';
   import BranchOpDialog from './BranchOpDialog.svelte';
   import type { ShellBranchOperations } from './branch-operations-bundle';
   import { isRevertAbortBaselineMatching } from './history-operations';
+  import type { RemoteOperations } from './remote-operations';
   import RepoDropOverlay from './RepoDropOverlay.svelte';
   import SettingsDrawer from './SettingsDrawer.svelte';
   import type { ShellDerivedState } from './shell-derived.svelte';
@@ -33,6 +36,7 @@
   } from './shell-workspace-interactions';
   import ShellNotices from './ShellNotices.svelte';
   import type { ShellSyncOperations } from './sync-operations-bundle';
+  import type { TagOperations } from './tag-operations';
 
   let {
     ui,
@@ -41,6 +45,9 @@
     repoPipeline,
     branchOps,
     syncOps = undefined,
+    remoteOps = undefined,
+    tagOps = undefined,
+    invokeCancelBackendOperation = undefined,
     viewNav = undefined,
     bookmarkClone,
   }: {
@@ -50,6 +57,12 @@
     repoPipeline: ShellRepoPipeline;
     branchOps: ShellBranchOperations;
     syncOps?: ShellSyncOperations;
+    remoteOps?: RemoteOperations;
+    tagOps?: TagOperations;
+    invokeCancelBackendOperation?: (
+      operationId: string,
+      repoId: string | null,
+    ) => Promise<void>;
     viewNav?: ShellNavigation;
     bookmarkClone: ShellBookmarkCloneWorkflow;
   } = $props();
@@ -329,6 +342,22 @@
     };
   });
 
+  /** 绑定当前打开令牌的 Remotes 对话框关闭回调（12D.3） */
+  const activeRemoteDialogCloseHandler = $derived.by<() => void>(() => {
+    const capturedToken = ui.remoteDialogOpenToken;
+    return () => {
+      ui.closeRemoteDialog(capturedToken);
+    };
+  });
+
+  /** 绑定当前打开令牌的 Tags 对话框关闭回调（12E.2） */
+  const activeTagDialogCloseHandler = $derived.by<() => void>(() => {
+    const capturedToken = ui.tagDialogOpenToken;
+    return () => {
+      ui.closeTagDialog(capturedToken);
+    };
+  });
+
   /** 绑定当前 OpenQuickly 会话代次的关闭回调（旧代次迟到回调绝不误关新打开面板，R1-P2-02） */
   const activeOpenQuicklyCloseHandler = $derived.by<() => void>(() => {
     const capturedGen = ui.openQuicklyGeneration;
@@ -566,6 +595,78 @@
         .catch(() => {});
     }}
     onClose={activeForcePushCloseHandler}
+  />
+{/if}
+
+<!-- 12D.3 远端管理统一模态对话框（Add / Edit Fetch & Push URL / Rename / Delete / Prune） -->
+{#if ui.remoteDialog !== null && remoteOps !== undefined}
+  <RemoteDialog
+    request={ui.remoteDialog}
+    existingRemotes={shellDerived.activeRepoRemotes ?? []}
+    repoId={repoStore.activeRepoId}
+    selectionGeneration={repoStore.selectionGeneration}
+    dialogOpenToken={ui.remoteDialogOpenToken}
+    externalBusy={shellDerived.isAnyOperationBusy}
+    needsRecovery={shellDerived.activeRepoNeedsRecovery}
+    recoveryReason={shellDerived.activeRepoRecoveryReason}
+    pruneRunning={shellDerived.activeSyncActivityForCurrentRepo.active &&
+      shellDerived.activeSyncActivityForCurrentRepo.kind === 'fetch'}
+    pruneCancelling={shellDerived.activeSyncActivityForCurrentRepo.cancelling}
+    pruneProgressMessage={shellDerived.activeSyncActivityForCurrentRepo.message}
+    pruneAuthWaiting={shellDerived.activeSyncActivityForCurrentRepo.authWaiting}
+    pruneAuthPromptHint={shellDerived.activeSyncActivityForCurrentRepo.authPromptHint}
+    onAddRemote={(input) => remoteOps.addRemote(input)}
+    onSetRemoteUrl={(input) => remoteOps.setRemoteUrl(input)}
+    onRenameRemote={(input) => remoteOps.renameRemote(input)}
+    onDeleteRemote={(input) => remoteOps.deleteRemote(input)}
+    onPruneRemote={(input) => remoteOps.pruneRemote(input)}
+    onCancelPrune={syncOps !== undefined
+      ? () => {
+          const opId = shellDerived.activeSyncActivityForCurrentRepo.operationId;
+          void syncOps.cancelActiveSyncOperation(opId);
+        }
+      : undefined}
+    onClose={activeRemoteDialogCloseHandler}
+  />
+{/if}
+
+<!-- 12E.2 标签管理统一模态对话框（Create / Delete Local / Push Single & All / 两阶段 Delete Remote） -->
+{#if ui.tagDialog !== null && tagOps !== undefined}
+  <TagDialog
+    request={ui.tagDialog}
+    snapshot={repoStore.snapshot}
+    refs={shellDerived.activeRepoRefs}
+    existingTags={shellDerived.activeRepoTags ?? []}
+    remotes={shellDerived.activeRepoRemotes ?? []}
+    remotesLoaded={shellDerived.activeRepoRemotes !== null}
+    remotesRevision={shellDerived.activeRepoRemotesRevision}
+    tagsLoaded={shellDerived.activeRepoTags !== null}
+    selectionGeneration={repoStore.selectionGeneration}
+    dialogOpenToken={ui.tagDialogOpenToken}
+    externalBusy={shellDerived.isAnyOperationBusy}
+    needsRecovery={shellDerived.activeRepoNeedsRecovery}
+    recoveryReason={shellDerived.activeRepoRecoveryReason}
+    syncRunning={shellDerived.activeSyncActivityForCurrentRepo.active &&
+      shellDerived.activeSyncActivityForCurrentRepo.kind === 'push'}
+    syncCancelling={shellDerived.activeSyncActivityForCurrentRepo.cancelling}
+    syncProgressMessage={shellDerived.activeSyncActivityForCurrentRepo.message}
+    syncAuthWaiting={shellDerived.activeSyncActivityForCurrentRepo.authWaiting}
+    syncAuthPromptHint={shellDerived.activeSyncActivityForCurrentRepo.authPromptHint}
+    onCreateTag={(input) => tagOps.createTag(input)}
+    onDeleteTagLocal={(input) => tagOps.deleteTagLocal(input)}
+    onPushTags={(input) => tagOps.pushTags(input)}
+    onPrepareDeleteTagRemote={(input) => tagOps.prepareDeleteTagRemote(input)}
+    onCancelPrepareDeleteTagRemote={invokeCancelBackendOperation !== undefined
+      ? (opId) => invokeCancelBackendOperation(opId, repoStore.activeRepoId)
+      : undefined}
+    onDeleteTagRemote={(input) => tagOps.deleteTagRemote(input)}
+    onCancelSync={syncOps !== undefined
+      ? () => {
+          const opId = shellDerived.activeSyncActivityForCurrentRepo.operationId;
+          void syncOps.cancelActiveSyncOperation(opId);
+        }
+      : undefined}
+    onClose={activeTagDialogCloseHandler}
   />
 {/if}
 

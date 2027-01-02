@@ -7,6 +7,8 @@ import {
   type CommandError,
   type DiffBasis,
   type RefEntry,
+  type RemoteEntry,
+  type TagEntry,
 } from '$lib/ipc';
 import { actionsStore } from '$stores/actions.svelte';
 import { draftStore } from '$stores/draft.svelte';
@@ -37,6 +39,7 @@ import type {
   ShellNavigation,
 } from './shell-workspace-interactions';
 import type { ShellSyncOperations } from './sync-operations-bundle';
+import type { TagOperations } from './tag-operations';
 
 /** 顶层插槽 Props 适配器依赖 */
 export interface ShellSlotBindingsDeps {
@@ -48,6 +51,7 @@ export interface ShellSlotBindingsDeps {
   viewNav: ShellNavigation;
   branchOps: ShellBranchOperations;
   syncOps: ShellSyncOperations;
+  tagOps?: TagOperations;
   bookmarkClone: ShellBookmarkCloneWorkflow;
 }
 
@@ -62,6 +66,7 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     viewNav,
     branchOps,
     syncOps,
+    tagOps,
     bookmarkClone,
   } = deps;
 
@@ -627,6 +632,102 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     onToggleActivity,
   };
 
+  const onAddRemote = (): void => {
+    if (!shellDerived.canManageRemotesNow) {
+      return;
+    }
+    ui.openRemoteDialog({ mode: 'add' });
+  };
+  const onEditRemote = (remote: RemoteEntry): void => {
+    if (!shellDerived.canManageRemotesNow) {
+      return;
+    }
+    ui.openRemoteDialog({ mode: 'edit', remote });
+  };
+  const onRenameRemote = (remote: RemoteEntry): void => {
+    if (!shellDerived.canManageRemotesNow) {
+      return;
+    }
+    ui.openRemoteDialog({ mode: 'rename', remote });
+  };
+  const onDeleteRemote = (remote: RemoteEntry): void => {
+    if (!shellDerived.canManageRemotesNow) {
+      return;
+    }
+    ui.openRemoteDialog({ mode: 'delete', remote });
+  };
+  const onPruneRemote = (remote: RemoteEntry): void => {
+    if (!shellDerived.canManageRemotesNow) {
+      return;
+    }
+    ui.openRemoteDialog({ mode: 'prune', remote });
+  };
+  const onRefreshRemotes = (): void => {
+    const activeId = repoStore.activeRepoId;
+    if (activeId !== null) {
+      void repoPipeline.loadRemotesForActiveRepo(
+        activeId,
+        repoStore.selectionGeneration,
+      );
+    }
+  };
+  const onCreateTag = (): void => {
+    if (!shellDerived.canNewTagNow) {
+      return;
+    }
+    ui.openTagDialog({ mode: 'create' });
+  };
+  const onCheckoutTag = (tag: TagEntry): void => {
+    if (shellDerived.isWorkingCopyWriteBlocked || tagOps === undefined) {
+      return;
+    }
+    void tagOps.checkoutTag(tag).catch(() => {});
+  };
+  const onDeleteTagLocal = (tag: TagEntry): void => {
+    if (shellDerived.isWorkingCopyWriteBlocked) {
+      return;
+    }
+    ui.openTagDialog({ mode: 'delete_local', tag });
+  };
+  const onPushTagSingle = (tag: TagEntry): void => {
+    if (shellDerived.isWorkingCopyWriteBlocked) {
+      return;
+    }
+    ui.openTagDialog({ mode: 'push', pushScope: 'single', tag });
+  };
+  const onPushTagsAll = (): void => {
+    if (shellDerived.isWorkingCopyWriteBlocked) {
+      return;
+    }
+    ui.openTagDialog({ mode: 'push', pushScope: 'all' });
+  };
+  const onDeleteTagRemote = (tag: TagEntry): void => {
+    if (shellDerived.isWorkingCopyWriteBlocked) {
+      return;
+    }
+    ui.openTagDialog({ mode: 'delete_remote', tag });
+  };
+  const onToggleVerifyTagSignatures = (nextVerify: boolean): void => {
+    ui.repoTagsVerifySignatures = nextVerify;
+    const activeId = repoStore.activeRepoId;
+    if (activeId !== null) {
+      void repoPipeline.loadTagsForActiveRepo(
+        activeId,
+        repoStore.selectionGeneration,
+        { verifySignatures: nextVerify },
+      );
+    }
+  };
+  const onRefreshTags = (): void => {
+    const activeId = repoStore.activeRepoId;
+    if (activeId !== null) {
+      void repoPipeline.loadTagsForActiveRepo(
+        activeId,
+        repoStore.selectionGeneration,
+      );
+    }
+  };
+
   /** Sidebar.svelte 响应式 Props 适配器 */
   const sidebarProps = {
     get workingCopyChangeCount() {
@@ -692,6 +793,41 @@ export function createShellSlotBindings(deps: ShellSlotBindingsDeps) {
     onMergeIntoCurrent: branchOps.openMergeBranchDialog,
     onRebaseCurrentOnto: branchOps.openRebaseBranchDialog,
     onCreateBranchAtHead,
+    get remoteEntries() {
+      return shellDerived.activeRepoRemotes;
+    },
+    get remotesLoading() {
+      return shellDerived.activeRepoRemotesLoading;
+    },
+    get remotesError() {
+      return shellDerived.activeRepoRemotesError;
+    },
+    get tagEntries() {
+      return shellDerived.activeRepoTags;
+    },
+    get tagsLoading() {
+      return shellDerived.activeRepoTagsLoading;
+    },
+    get tagsError() {
+      return shellDerived.activeRepoTagsError;
+    },
+    get verifyTagSignatures() {
+      return ui.repoTagsVerifySignatures;
+    },
+    onAddRemote,
+    onEditRemote,
+    onRenameRemote,
+    onDeleteRemote,
+    onPruneRemote,
+    onRefreshRemotes,
+    onCreateTag,
+    onCheckoutTag,
+    onDeleteTagLocal,
+    onPushTagSingle,
+    onPushTagsAll,
+    onDeleteTagRemote,
+    onToggleVerifyTagSignatures,
+    onRefreshTags,
   };
 
   /** Working Copy 状态横幅 Props 适配器 */

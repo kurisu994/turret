@@ -224,6 +224,7 @@
     onCopyCommitSha = undefined,
     onCheckoutCommit = undefined,
     onNewBranchFromCommit = undefined,
+    onNewTagFromCommit = undefined,
     onRequestRevertCommit = undefined,
     onRequestResetCommit = undefined,
   }: CommitListProps = $props();
@@ -520,6 +521,7 @@
           recoveryReason,
           hasCheckoutHandler: onCheckoutCommit !== undefined,
           hasNewBranchHandler: onNewBranchFromCommit !== undefined,
+          hasNewTagHandler: onNewTagFromCommit !== undefined,
           hasRevertHandler: onRequestRevertCommit !== undefined,
           hasResetHandler: onRequestResetCommit !== undefined,
         }),
@@ -811,6 +813,7 @@
         onRequestResetCommit?.(targetEntry);
         break;
       case 'new_tag_from_commit':
+        onNewTagFromCommit?.(targetEntry);
         break;
     }
   }

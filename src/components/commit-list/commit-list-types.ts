@@ -220,6 +220,8 @@ export interface CommitListProps {
   onCheckoutCommit?: (entry: CommitSummaryEntry) => void;
   /** 右键菜单触发从此提交新建分支回调 */
   onNewBranchFromCommit?: (entry: CommitSummaryEntry) => void;
+  /** 右键菜单触发从此提交新建标签回调（12E.2） */
+  onNewTagFromCommit?: (entry: CommitSummaryEntry) => void;
   /** 右键菜单触发打开 Revert 对话框回调 */
   onRequestRevertCommit?: (entry: CommitSummaryEntry) => void;
   /** 右键菜单触发打开 Reset 对话框回调 */

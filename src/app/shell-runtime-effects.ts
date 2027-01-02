@@ -129,6 +129,8 @@ export function createNativeMenuSynchronizer(
       canPushNow: derived.canPushNow,
       canNewBranchNow: derived.canNewBranchNow,
       canCheckoutBranchNow: derived.canCheckoutBranchNow,
+      canNewTagNow: derived.canNewTagNow,
+      canManageRemotesNow: derived.canManageRemotesNow,
       isModalOpen: derived.isModalOpen,
       needsRecovery: derived.activeRepoNeedsRecovery,
       isSyncWriteBlocked: derived.isSyncWriteBlocked,
@@ -168,6 +170,7 @@ export function runRepoSwitchCleanupEffect(
   ui: ShellViewState,
   repoOperationState: RepoOperationState,
   cancelVerticalDrag: () => void,
+  clearRemotesTagsIfRepoMismatch?: (activeRepoId: string | null) => void,
 ): void {
   const activeId = repoStore.activeRepoId;
   const activeGen = repoStore.selectionGeneration;
@@ -185,12 +188,19 @@ export function runRepoSwitchCleanupEffect(
       prevRepoId !== undefined &&
       prevRepoId !== null
     ) {
-      // R5-P1-01 / R6-P1-03 / R10-P1-01：仅在真正切仓或会话代次变更时清理已离开旧会话遗留的工作副本恢复锁（含 Diff 确认要求）；同仓切视图绝不清理
+      // R5-P1-01 / R6-P1-03 / R10-P1-01：仅在真正切仓或会话代次变更时清理已离开旧会话遗留的工作副本恢复锁（作废旧会话确认资格，持久未核实远端状态仍按仓库保留）；同仓切视图绝不清理
       repoOperationState.clearRepoNeedsRecovery(prevRepoId, {
         scope: 'working_copy',
         generation: prevGen,
         sessionCleanup: true,
       });
+    }
+    if ((repoChanged || generationChanged) && activeId !== null) {
+      // W4B-R1-P1-05：回切存在未核实远端/Prune 状态的仓库时，立即为新会话建立新的双确认恢复锁
+      repoOperationState.rehydratePersistentRecoveryForSession?.(
+        activeId,
+        activeGen,
+      );
     }
     if (repoChanged) {
       repoOperationState.syncRepoStoreBusyForActiveRepo();
@@ -217,6 +227,10 @@ export function runRepoSwitchCleanupEffect(
     ) {
       ui.resetBranchCreateDialogState();
       ui.resetWave3Dialogs();
+      ui.resetWave4Dialogs();
+      if (activeId === null || repoChanged || generationChanged) {
+        clearRemotesTagsIfRepoMismatch?.(activeId);
+      }
       ui.hunkDiscardDialogOpen = false;
       ui.fileDiscardDialogOpen = false;
     }

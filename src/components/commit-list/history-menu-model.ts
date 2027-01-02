@@ -91,6 +91,7 @@ export function buildHistoryContextMenuItems(params: {
   readonly recoveryReason?: string | null;
   readonly hasCheckoutHandler?: boolean;
   readonly hasNewBranchHandler?: boolean;
+  readonly hasNewTagHandler?: boolean;
   readonly hasRevertHandler?: boolean;
   readonly hasResetHandler?: boolean;
 }): readonly HistoryContextMenuItem[] {
@@ -150,6 +151,11 @@ export function buildHistoryContextMenuItems(params: {
     '未绑定新建分支处理器',
     { allowDuringOperation: true },
   );
+  const newTagGate = resolveCommonWriteBlock(
+    params.hasNewTagHandler,
+    '未绑定新建标签处理器',
+    { allowDuringOperation: true },
+  );
   const revertGate = resolveCommonWriteBlock(
     params.hasRevertHandler,
     '未绑定 Revert 处理器',
@@ -189,9 +195,11 @@ export function buildHistoryContextMenuItems(params: {
       id: 'new_tag_from_commit',
       group: 'ref',
       label: '从此提交新建标签…',
-      description: null,
-      disabled: true,
-      disabledReason: '标签管理功能计划于后续波次（12E.2）交付',
+      description: newTagGate.disabled
+        ? null
+        : `基于 ${entry.shortOid} 创建轻量或附注标签`,
+      disabled: newTagGate.disabled,
+      disabledReason: newTagGate.disabledReason,
     },
     {
       id: 'revert_commit',

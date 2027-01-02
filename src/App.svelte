@@ -233,11 +233,16 @@
   // 将当前仓库、视图、Amend、分支与同步能力实时同步至原生菜单
   $effect(() => { shell.nativeMenuSync.syncNow(); });
 
-  // 切仓或仓库选择代次变化时同步按仓忙碌态、取消垂直分隔线拖动并关闭旧仓分支弹窗
+  // 切仓或仓库选择代次变化时同步按仓忙碌态、取消垂直分隔线拖动、清理旧仓分支与 Wave 4B 远端/标签弹窗及缓存
   $effect(() => {
-    runRepoSwitchCleanupEffect(ui, shell.repoOperationState, () => {
-      nativeLayout.verticalDragController.cancel('repo_switch');
-    });
+    runRepoSwitchCleanupEffect(
+      ui,
+      shell.repoOperationState,
+      () => {
+        nativeLayout.verticalDragController.cancel('repo_switch');
+      },
+      repoPipeline.clearRemotesTagsIfRepoMismatch,
+    );
   });
 
   // 侧边栏折叠或切入 Bookmarks 视图时取消进行中的垂直分隔线拖动
@@ -323,6 +328,9 @@
     {repoPipeline}
     {branchOps}
     syncOps={shell.syncOps}
+    remoteOps={shell.remoteOps}
+    tagOps={shell.tagOps}
+    {invokeCancelBackendOperation}
     {viewNav}
     bookmarkClone={interactions.bookmarkClone}
   />

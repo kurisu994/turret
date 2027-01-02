@@ -14,7 +14,7 @@ export type ShellActiveView = 'working_copy' | 'history' | 'stashes' | 'bookmark
 /** 设置抽屉页签标识 */
 export type SettingsTab = 'ai' | 'general' | 'identity';
 
-/** 主应用壳当前已交付波次集合（纳入 11D.1 Clone 与 12B.4 Stash） */
+/** 主应用壳当前已交付波次集合（纳入 11D.1 Clone、12B.4 Stash、12D.3 Remotes 与 12E.2 Tags） */
 export const APP_SHELL_DELIVERED_WAVES: ReadonlySet<string> = new Set([
   ...PRODUCTION_DELIVERED_WAVES,
   '11B.1',
@@ -25,9 +25,11 @@ export const APP_SHELL_DELIVERED_WAVES: ReadonlySet<string> = new Set([
   '11C.3',
   '11D.1',
   '12B.4',
+  '12D.3',
+  '12E.2',
 ]);
 
-/** 主壳放行动作白名单（统一包含 11B/11C/11D、12A.3 view.diff_split 与 12B.4 Stash 动作） */
+/** 主壳放行动作白名单（统一包含 11B/11C/11D、12A.3 view.diff_split、12B.4 Stash、12D.3 Remotes 与 12E.2 Tags 动作） */
 export const APP_SHELL_DELIVERED_ACTION_IDS: ReadonlySet<string> = new Set([
   ...M11B_SHELL_DELIVERED_ACTION_IDS,
   'branch.new',
@@ -36,9 +38,11 @@ export const APP_SHELL_DELIVERED_ACTION_IDS: ReadonlySet<string> = new Set([
   'view.diff_split',
   'view.stashes',
   'repo.stash_save',
+  'remote.manage',
+  'tag.new',
 ]);
 
-/** 原生菜单状态同步与唯一监听清单（纳入 file.clone_repo、branch.new / branch.checkout 与 12B.4 Stash 动作） */
+/** 原生菜单状态同步与唯一监听清单（纳入 file.clone_repo、branch.new / branch.checkout、12B.4 Stash、12D.3 Remotes 与 12E.2 Tags 动作） */
 export const APP_SHELL_NATIVE_MENU_ACTION_IDS: readonly string[] = [
   ...M11B_NATIVE_MENU_ACTION_IDS,
   'branch.new',
@@ -46,6 +50,8 @@ export const APP_SHELL_NATIVE_MENU_ACTION_IDS: readonly string[] = [
   'file.clone_repo',
   'view.stashes',
   'repo.stash_save',
+  'remote.manage',
+  'tag.new',
 ];
 
 /** 后端窗口关闭通知事件名（用于运行期清理外部已打开窗口映射） */

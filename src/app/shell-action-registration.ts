@@ -52,6 +52,8 @@ export interface ShellActionRegistrationDeps {
   runSyncPush: () => Promise<unknown>;
   openNewBranchDialog: (startPoint?: string | null) => void;
   openCheckoutBranchDialog: () => void;
+  openManageRemotesDialog?: () => void;
+  openNewTagDialog?: () => void;
   openCloneDialogFromAction: () => void;
   minimizeNativeWindow: () => Promise<void>;
   flushAndCloseNativeWindow: (forceDestroy: boolean) => Promise<void>;
@@ -301,6 +303,36 @@ export function registerShellFallbackHandlers(deps: ShellActionRegistrationDeps)
         })
       : () => {},
   );
+  if (deps.openManageRemotesDialog !== undefined) {
+    const openManageRemotes = deps.openManageRemotesDialog;
+    unregisters.push(
+      !actionsStore.hasHandler('remote.manage')
+        ? actionsStore.registerHandler('remote.manage', () => {
+            if (isWriteBlocked()) {
+              return;
+            }
+            openManageRemotes();
+          })
+        : () => {},
+    );
+  }
+  if (deps.openNewTagDialog !== undefined) {
+    const openNewTag = deps.openNewTagDialog;
+    unregisters.push(
+      !actionsStore.hasHandler('tag.new')
+        ? actionsStore.registerHandler('tag.new', () => {
+            if (
+              isWriteBlocked() ||
+              repoStore.snapshot === null ||
+              repoStore.snapshot.headKind === 'Unborn'
+            ) {
+              return;
+            }
+            openNewTag();
+          })
+        : () => {},
+    );
+  }
   unregisters.push(
     !actionsStore.hasHandler('file.clone_repo')
       ? actionsStore.registerHandler('file.clone_repo', () => {

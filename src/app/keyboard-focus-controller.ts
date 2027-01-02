@@ -65,6 +65,7 @@ export interface KeyboardFocusControllerDeps {
   openStashSaveDialog?: () => void;
   openNewBranchDialog: (startPoint?: string | null) => void;
   openCheckoutBranchDialog: () => void;
+  openNewTagDialog?: () => void;
   handleToggleAmendAction: () => Promise<void>;
   handleCommitAction: () => Promise<void>;
 }
@@ -255,6 +256,27 @@ export function createKeyboardFocusController(deps: KeyboardFocusControllerDeps)
       }
       event.preventDefault();
       deps.openCheckoutBranchDialog();
+      return true;
+    }
+
+    // Cmd/Ctrl+T：打开新建标签对话框（12E.2，disabled_in_text_input，Unborn/恢复锁/模态期间禁用）
+    if (!event.shiftKey && (lowerKey === 't' || event.code === 'KeyT')) {
+      const tagBlocked =
+        deps.isModalOpen() ||
+        deps.getIsRepoNeedsRecovery?.() === true ||
+        deps.getIsWorkingCopyWriteBlocked?.() === true ||
+        deps.getIsAnyOperationBusy();
+      if (
+        isTextInput ||
+        !repoStore.hasRepo ||
+        repoStore.snapshot?.headKind === 'Unborn' ||
+        tagBlocked ||
+        !deps.openNewTagDialog
+      ) {
+        return false;
+      }
+      event.preventDefault();
+      deps.openNewTagDialog();
       return true;
     }
 
